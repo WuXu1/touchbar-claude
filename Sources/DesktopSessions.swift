@@ -32,6 +32,7 @@ final class DesktopSessions {
     private var axBusy = false
     private var lastAX = 0.0
     private var axTitle: (title: String, at: Double)?      // the open session's title, from the window's page title
+    private var axNilSince = 0.0                           // when reads started finding no session page
     private var axAwaiting = false                         // its sidebar row says "Awaiting input"
     private var untrackedNow: String?                      // set when that session isn't one the app's files know (cloud)
     private var axPid: pid_t = 0
@@ -62,8 +63,7 @@ final class DesktopSessions {
             guard let self else { return }
             let (t, awaiting) = self.readView()
             self.lock.lock()
-            if let t { self.axTitle = (t, CACurrentMediaTime()) }
-            self.axAwaiting = awaiting
+            self.apply(t, awaiting)
             self.recompute()
             self.lock.unlock()
             TextMorph.kick()
@@ -83,6 +83,19 @@ final class DesktopSessions {
 
     /// The open session's sidebar row says it's waiting for you.
     var awaitingInput: Bool { lock.lock(); defer { lock.unlock() }; return axAwaiting }
+
+    /// What a read of the window means. No session page found is how the window looks between pages as much as when
+    /// you've left the sessions (settings, plugins), so only believe it if it lasts.
+    private func apply(_ title: String?, _ awaiting: Bool) {   // `lock` held
+        let now = CACurrentMediaTime()
+        if let title {
+            axTitle = (title, now)
+            axNilSince = 0
+        } else if axTitle != nil {
+            if axNilSince == 0 { axNilSince = now } else if now - axNilSince > 1.2 { axTitle = nil }
+        }
+        axAwaiting = awaiting
+    }
 
     private func recompute() {   // `lock` held
         if let a = axTitle {
@@ -123,8 +136,7 @@ final class DesktopSessions {
             guard let self else { return }
             let (title, awaiting) = self.readView()
             self.lock.lock()
-            if let t = title { self.axTitle = (t, CACurrentMediaTime()) }
-            self.axAwaiting = awaiting
+            self.apply(title, awaiting)
             self.recompute()
             self.axBusy = false
             self.lock.unlock()
@@ -190,13 +202,9 @@ final class DesktopSessions {
             for c in (k as? [AXUIElement]) ?? [] { findPages(c, d + 1) }
         }
         for win in wins { findPages(win, 0) }
-        var title = pages.filter { !$0.isEmpty && (rowTitle == $0 || rowTitle.hasPrefix($0 + " ")) }.max { $0.count < $1.count }
-        if title == nil, !rowTitle.isEmpty {
-            // No page matched (an odd title): take the row's title without its status words.
-            let stripped = rowTitle.replacingOccurrences(of: #"(\s+(Running|Awaiting input|Cloud|Merged|Idle))+$"#, with: "", options: .regularExpression)
-            title = stripped.isEmpty ? nil : stripped
-        }
-        if title == nil, rowTitle.isEmpty { title = pages.first }
+        // Only a session page counts. On any other page (settings, plugins, a chat) no session is open, so nothing
+        // is made up from the sidebar.
+        let title = pages.filter { !$0.isEmpty && (rowTitle == $0 || rowTitle.hasPrefix($0 + " ")) }.max { $0.count < $1.count }
         return (title, rowTitle.contains("Awaiting input"))
     }
 
@@ -239,7 +247,7 @@ final class DesktopSessions {
         seen = seen.filter { paths.contains($0.key) }
         lock.lock()
         entries = found
-        viewedCli = best?.cli
+        viewedCli = best?.cli ?? viewedCli
         recompute()
         let want = wanted.union(best.map { [$0.cli] } ?? [])
         lock.unlock()
