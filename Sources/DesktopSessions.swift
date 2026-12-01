@@ -57,11 +57,17 @@ final class DesktopSessions {
     /// The Claude Code session id of the session you last viewed in the Claude app.
     /// The app announced that the window now shows the session titled `title` (see ClaudeAppEvents).
     func viewedTitleChanged(_ title: String) {
-        lock.lock()
-        axTitle = (title, CACurrentMediaTime())
-        recompute()
-        lock.unlock()
-        TextMorph.kick()
+        // The page that announced it may be a hidden one, so don't trust its title: look at the window.
+        axQueue.async { [weak self] in
+            guard let self else { return }
+            let (t, awaiting) = self.readView()
+            self.lock.lock()
+            if let t { self.axTitle = (t, CACurrentMediaTime()) }
+            self.axAwaiting = awaiting
+            self.recompute()
+            self.lock.unlock()
+            TextMorph.kick()
+        }
     }
 
     /// When you last viewed this session (ms since 1970), per the app's files.
@@ -127,7 +133,6 @@ final class DesktopSessions {
 
     // Runs on `axQueue`.
     private var cachedLink: AXUIElement?
-    private var cachedWeb: AXUIElement?
     private var axApp: AXUIElement?
     private var axAppChecked = 0.0
 
@@ -145,7 +150,6 @@ final class DesktopSessions {
                 axApp = el
                 axPid = app.processIdentifier
                 cachedLink = nil
-                cachedWeb = nil
             }
         }
         guard let el = axApp else { return (nil, false) }
@@ -155,23 +159,7 @@ final class DesktopSessions {
         AXUIElementCopyAttributeValue(el, kAXWindowsAttribute as CFString, &windows)
         let wins = (windows as? [AXUIElement]) ?? []
 
-        // The page title: the web area is near the top of the window, so finding it again is quick.
-        var title: String?
-        if let w = cachedWeb { let t = str(w, kAXTitleAttribute); if t.hasSuffix(suffix) { title = String(t.dropLast(suffix.count)) } }
-        if title == nil {
-            cachedWeb = nil
-            func findWeb(_ e: AXUIElement, _ d: Int) -> AXUIElement? {
-                if d > 8 { return nil }
-                if str(e, kAXRoleAttribute) == "AXWebArea", str(e, kAXTitleAttribute).hasSuffix(suffix) { return e }
-                var k: CFTypeRef?
-                AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &k)
-                for c in (k as? [AXUIElement]) ?? [] { if let r = findWeb(c, d + 1) { return r } }
-                return nil
-            }
-            for win in wins { if let w = findWeb(win, 0) { cachedWeb = w; title = String(str(w, kAXTitleAttribute).dropLast(suffix.count)); break } }
-        }
-
-        // The open sidebar row ("Name Awaiting input Cloud", "Name Running", ...): is the session waiting for you?
+        // The open sidebar row ("Name", "Name Running", "Name Awaiting input Cloud", ...).
         var rowTitle = ""
         if let link = cachedLink, str(link, "AXARIACurrent") == "page" { rowTitle = str(link, kAXTitleAttribute) }
         else {
@@ -186,6 +174,29 @@ final class DesktopSessions {
             }
             for win in wins { if let link = walk(win, 0) { cachedLink = link; rowTitle = str(link, kAXTitleAttribute); break } }
         }
+
+        // The window keeps a page for each session you've opened, hidden ones included, each titled
+        // "<session> - Claude Code". The open one is the one the open sidebar row starts with.
+        var pages: [String] = []
+        func findPages(_ e: AXUIElement, _ d: Int) {
+            if d > 16 { return }
+            if str(e, kAXRoleAttribute) == "AXWebArea" {
+                let t = str(e, kAXTitleAttribute)
+                if t.hasSuffix(suffix) { pages.append(String(t.dropLast(suffix.count))) }
+                return
+            }
+            var k: CFTypeRef?
+            AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &k)
+            for c in (k as? [AXUIElement]) ?? [] { findPages(c, d + 1) }
+        }
+        for win in wins { findPages(win, 0) }
+        var title = pages.filter { !$0.isEmpty && (rowTitle == $0 || rowTitle.hasPrefix($0 + " ")) }.max { $0.count < $1.count }
+        if title == nil, !rowTitle.isEmpty {
+            // No page matched (an odd title): take the row's title without its status words.
+            let stripped = rowTitle.replacingOccurrences(of: #"(\s+(Running|Awaiting input|Cloud|Merged|Idle))+$"#, with: "", options: .regularExpression)
+            title = stripped.isEmpty ? nil : stripped
+        }
+        if title == nil, rowTitle.isEmpty { title = pages.first }
         return (title, rowTitle.contains("Awaiting input"))
     }
 
@@ -277,7 +288,13 @@ final class DesktopSessions {
     private static let titleRE = try! NSRegularExpression(pattern: #""title":"((?:[^"\\]|\\.)*)""#)
 
     /// The session's title (it follows "isArchived" in the file).
+    private static let titleSourceRE = try! NSRegularExpression(pattern: #""title":"((?:[^"\\]|\\.)*)","titleSource""#)
+
     private static func title(in text: String) -> String {
+        // "title" is always followed by "titleSource"; match on that so a missing "isArchived" doesn't lose it.
+        if let m = titleSourceRE.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)), m.numberOfRanges > 1,
+           let data = "[\"\((text as NSString).substring(with: m.range(at: 1)))\"]".data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [String], let t = arr.first { return t }
         guard let after = text.range(of: "\"isArchived\":") else { return "" }
         let tail = String(text[after.upperBound...])
         guard let m = titleRE.firstMatch(in: tail, range: NSRange(location: 0, length: (tail as NSString).length)), m.numberOfRanges > 1,
