@@ -811,7 +811,7 @@ enum Renderer {
                 if shine {
                     TextImage.draw(words, in: c, at: CGPoint(x: x, y: top), alpha: 0.68)
                     // The shine: the same words, brighter, through a band of thin strips whose brightness follows the sweep.
-                    let strips = 28
+                    let strips = 16
                     for k in 0..<strips {
                         let g = Shimmer.gain(at: (Double(k) + 0.5) / Double(strips), tau: tau)
                         if g < 0.03 { continue }

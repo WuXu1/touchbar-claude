@@ -600,11 +600,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
     private func checkScreenshot() {
         let now = CACurrentMediaTime()
-        guard now - lastScreenshotCheck > 0.4 else { return }
+        guard now - lastScreenshotCheck > 1.0 else { return }
         lastScreenshotCheck = now
         let on = Self.screenshotOnScreen()
         if on, !steppedAside {
             steppedAside = true
+            barShowing = false
             PrivateTouchBar.minimize(bar)
         } else if !on, steppedAside {
             steppedAside = false
@@ -754,7 +755,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         if page == .status || CACurrentMediaTime() < transitionUntil { fullView.needsDisplay = true }
         if page == .stats || CACurrentMediaTime() < transitionUntil { statsView.needsDisplay = true }
         stageView.needsDisplay = true
-        trayView.needsDisplay = true
+        if !barShowing { trayView.needsDisplay = true }   // the minimised button isn't visible while the bar is up
     }
 
     // MARK: Pages
@@ -887,13 +888,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         other is NSClickGestureRecognizer
     }
 
+    private var barShowing = false
+
     @objc func showBar() {
+        barShowing = true
         guard !asleep else { return }
         PrivateTouchBar.showCloseBox(false)
         PrivateTouchBar.present(bar, trayId: trayId)
         PrivateTouchBar.showCloseBox(false)
     }
-    @objc func hideBar() { PrivateTouchBar.minimize(bar) }
+    @objc func hideBar() { barShowing = false; PrivateTouchBar.minimize(bar) }
 
     @objc private func toggleKeep(_ sender: NSMenuItem) {
         keepShowing.toggle()
