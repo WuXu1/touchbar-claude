@@ -51,6 +51,9 @@ final class ClaudeAppEvents {
         let el = AXUIElementCreateApplication(pid)
         AXUIElementSetAttributeValue(el, "AXManualAccessibility" as CFString, kCFBooleanTrue)   // Electron builds its tree only when asked
         AXObserverAddNotification(obs, el, "AXTitleChanged" as CFString, nil)
+        // A row appearing (a turn starting) isn't a title change: these are what the app announces around it.
+        AXObserverAddNotification(obs, el, "AXLiveRegionChanged" as CFString, nil)
+        AXObserverAddNotification(obs, el, "AXCreated" as CFString, nil)
         CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(obs), .defaultMode)
         return obs
     }
@@ -58,12 +61,18 @@ final class ClaudeAppEvents {
     // MARK: Handling
 
     fileprivate func handle(_ element: AXUIElement, _ notification: String) {
+        if notification == "AXLiveRegionChanged" || notification == "AXCreated" {
+            ClaudeAppText.shared.nudge()
+            return
+        }
         guard notification == "AXTitleChanged" else { return }
         func str(_ a: String) -> String { var v: CFTypeRef?; AXUIElementCopyAttributeValue(element, a as CFString, &v); return v as? String ?? "" }
         let role = str(kAXRoleAttribute)
         let title = str(kAXTitleAttribute)
         if role == "AXButton", title.hasSuffix(" running"), title.count > 8 {
             ClaudeAppText.shared.rowChanged(element, words: String(title.dropLast(8)))
+        } else if role == "AXButton" {
+            ClaudeAppText.shared.rowMayHaveEnded(element)
         } else if role == "AXWebArea", title.hasSuffix(" - Claude Code") {
             DesktopSessions.shared.viewedTitleChanged(String(title.dropLast(" - Claude Code".count)))
         }

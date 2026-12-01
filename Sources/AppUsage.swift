@@ -128,7 +128,11 @@ final class ClaudeAppUsage {
                 let t = string(e, kAXTitleAttribute)
                 if !t.isEmpty {
                     seen = true
-                    if t.hasSuffix(" Running") || t.hasSuffix(" Awaiting input") { n += 1 }
+                    // Rows read "Name Running", "Name Awaiting input", or for a cloud session "Name Running Cloud", where
+                    // "Running" describes the cloud environment (an idle session shows it too), not a turn in progress.
+                    let cloud = t.hasSuffix(" Cloud")
+                    let base = cloud ? String(t.dropLast(6)) : t
+                    if base.hasSuffix(" Awaiting input") || (!cloud && base.hasSuffix(" Running")) { n += 1 }
                 }
                 return
             }

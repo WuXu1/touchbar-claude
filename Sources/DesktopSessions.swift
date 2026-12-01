@@ -31,7 +31,9 @@ final class DesktopSessions {
     private let axQueue = DispatchQueue(label: "touchbarclaude.desktopsessions.ax", qos: .utility)
     private var axBusy = false
     private var lastAX = 0.0
-    private var axTitle: (title: String, at: Double)?
+    private var axTitle: (title: String, at: Double)?      // the open session's title, from the window's page title
+    private var axAwaiting = false                         // its sidebar row says "Awaiting input"
+    private var untrackedNow: String?                      // set when that session isn't one the app's files know (cloud)
     private var axPid: pid_t = 0
 
     private static let root = FileManager.default.homeDirectoryForCurrentUser
@@ -66,19 +68,35 @@ final class DesktopSessions {
     func focusedAt(cli: String) -> Double? { lock.lock(); defer { lock.unlock() }; return entries[cli]?.focused }
 
     /// The window answers at once; the file only after the app has written it, a second or three later.
+    /// For a session the files don't know about (a cloud session) this is "app:<title>": the bar tracks those from
+    /// the window alone.
     var viewed: String? { lock.lock(); defer { lock.unlock() }; return viewedNow }
 
+    /// The title of the open session when it isn't one the app's files know (a cloud session), else nil.
+    var untrackedViewedTitle: String? { lock.lock(); defer { lock.unlock() }; return untrackedNow }
+
+    /// The open session's sidebar row says it's waiting for you.
+    var awaitingInput: Bool { lock.lock(); defer { lock.unlock() }; return axAwaiting }
+
     private func recompute() {   // `lock` held
-        if let a = axTitle, CACurrentMediaTime() - a.at < 4, let cli = match(a.title) { viewedNow = cli } else { viewedNow = viewedCli }
+        if let a = axTitle {
+            // The window's page title holds until the window says otherwise (it doesn't go stale).
+            if let cli = match(a.title) { viewedNow = cli; untrackedNow = nil }
+            else { viewedNow = "app:" + a.title; untrackedNow = a.title }
+        } else {
+            viewedNow = viewedCli
+            untrackedNow = nil
+        }
     }
 
-    /// The session whose title the open sidebar row starts with ("Name Running", "Name Cloud", ...). Call with `lock` held.
-    private func match(_ rowTitle: String) -> String? {
-        var best: (cli: String, len: Int, focused: Double)?
-        for (cli, e) in entries where !e.title.isEmpty && rowTitle.hasPrefix(e.title) && rowTitle.count - e.title.count <= 40 {
-            if best == nil || e.title.count > best!.len || (e.title.count == best!.len && e.focused > best!.focused) {
-                best = (cli, e.title.count, e.focused)
-            }
+    private static func normal(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+
+    /// The tracked session with exactly this title (the most recently viewed if several). Call with `lock` held.
+    private func match(_ title: String) -> String? {
+        let t = Self.normal(title)
+        var best: (cli: String, focused: Double)?
+        for (cli, e) in entries where !e.title.isEmpty && Self.normal(e.title) == t {
+            if best == nil || e.focused > best!.focused { best = (cli, e.focused) }
         }
         return best?.cli
     }
@@ -86,18 +104,21 @@ final class DesktopSessions {
     /// Call every tick while it matters: reads the Claude window's open row, only while that window is in front
     /// (that's when you can switch sessions in it) and at most twice a second.
     func pollView() {
-        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == ClaudeApp.desktopBundleId else { return }
+        lock.lock(); let unknown = axTitle == nil; lock.unlock()
+        // While the window is in front (that's when you can switch session); and once at the start, to learn where we are.
+        guard unknown || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == ClaudeApp.desktopBundleId else { return }
         let now = CACurrentMediaTime()
         lock.lock()
-        let go = !axBusy && now - lastAX >= 0.6
+        let go = !axBusy && now - lastAX >= (unknown ? 2.0 : 0.6)
         if go { axBusy = true; lastAX = now }
         lock.unlock()
         guard go else { return }
         axQueue.async { [weak self] in
             guard let self else { return }
-            let t = self.currentRowTitle()
+            let (title, awaiting) = self.readView()
             self.lock.lock()
-            self.axTitle = t.map { ($0, CACurrentMediaTime()) }
+            if let t = title { self.axTitle = (t, CACurrentMediaTime()) }
+            self.axAwaiting = awaiting
             self.recompute()
             self.axBusy = false
             self.lock.unlock()
@@ -106,50 +127,66 @@ final class DesktopSessions {
 
     // Runs on `axQueue`.
     private var cachedLink: AXUIElement?
+    private var cachedWeb: AXUIElement?
     private var axApp: AXUIElement?
     private var axAppChecked = 0.0
 
-    private func currentRowTitle() -> String? {
-        guard AXIsProcessTrusted() else { return nil }
+    /// The open session's title (from the window's page title, "<title> - Claude Code") and whether its sidebar row
+    /// says "Awaiting input".
+    private func readView() -> (String?, Bool) {
+        guard AXIsProcessTrusted() else { return (nil, false) }
         let now = CACurrentMediaTime()
         if axApp == nil || now - axAppChecked > 3 {   // is the app still the same process?
             axAppChecked = now
-            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: ClaudeApp.desktopBundleId).first else { axApp = nil; return nil }
+            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: ClaudeApp.desktopBundleId).first else { axApp = nil; return (nil, false) }
             if axPid != app.processIdentifier || axApp == nil {
                 let el = AXUIElementCreateApplication(app.processIdentifier)
                 AXUIElementSetAttributeValue(el, "AXManualAccessibility" as CFString, kCFBooleanTrue)
                 axApp = el
                 axPid = app.processIdentifier
                 cachedLink = nil
+                cachedWeb = nil
             }
         }
-        guard let el = axApp else { return nil }
+        guard let el = axApp else { return (nil, false) }
         func str(_ e: AXUIElement, _ a: String) -> String { var v: CFTypeRef?; AXUIElementCopyAttributeValue(e, a as CFString, &v); return v as? String ?? "" }
-        // Cheap: is the row we found last time still the open one?
-        if let link = cachedLink, str(link, "AXARIACurrent") == "page" {
-            let t = str(link, kAXTitleAttribute)
-            if !t.isEmpty { return t }
-        }
-        cachedLink = nil
-        // Otherwise find it (the sidebar comes early in the window, so this stops soon after).
-        func walk(_ e: AXUIElement, _ d: Int) -> AXUIElement? {
-            if d > 60 { return nil }
-            if str(e, kAXRoleAttribute) == "AXLink" { return str(e, "AXARIACurrent") == "page" ? e : nil }
-            var k: CFTypeRef?
-            AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &k)
-            for c in (k as? [AXUIElement]) ?? [] { if let r = walk(c, d + 1) { return r } }
-            return nil
-        }
-        var w: CFTypeRef?
-        AXUIElementCopyAttributeValue(el, kAXWindowsAttribute as CFString, &w)
-        for win in (w as? [AXUIElement]) ?? [] {
-            if let link = walk(win, 0) {
-                cachedLink = link
-                let t = str(link, kAXTitleAttribute)
-                if !t.isEmpty { return t }
+        let suffix = " - Claude Code"
+        var windows: CFTypeRef?
+        AXUIElementCopyAttributeValue(el, kAXWindowsAttribute as CFString, &windows)
+        let wins = (windows as? [AXUIElement]) ?? []
+
+        // The page title: the web area is near the top of the window, so finding it again is quick.
+        var title: String?
+        if let w = cachedWeb { let t = str(w, kAXTitleAttribute); if t.hasSuffix(suffix) { title = String(t.dropLast(suffix.count)) } }
+        if title == nil {
+            cachedWeb = nil
+            func findWeb(_ e: AXUIElement, _ d: Int) -> AXUIElement? {
+                if d > 8 { return nil }
+                if str(e, kAXRoleAttribute) == "AXWebArea", str(e, kAXTitleAttribute).hasSuffix(suffix) { return e }
+                var k: CFTypeRef?
+                AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &k)
+                for c in (k as? [AXUIElement]) ?? [] { if let r = findWeb(c, d + 1) { return r } }
+                return nil
             }
+            for win in wins { if let w = findWeb(win, 0) { cachedWeb = w; title = String(str(w, kAXTitleAttribute).dropLast(suffix.count)); break } }
         }
-        return nil
+
+        // The open sidebar row ("Name Awaiting input Cloud", "Name Running", ...): is the session waiting for you?
+        var rowTitle = ""
+        if let link = cachedLink, str(link, "AXARIACurrent") == "page" { rowTitle = str(link, kAXTitleAttribute) }
+        else {
+            cachedLink = nil
+            func walk(_ e: AXUIElement, _ d: Int) -> AXUIElement? {
+                if d > 60 { return nil }
+                if str(e, kAXRoleAttribute) == "AXLink" { return str(e, "AXARIACurrent") == "page" ? e : nil }
+                var k: CFTypeRef?
+                AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &k)
+                for c in (k as? [AXUIElement]) ?? [] { if let r = walk(c, d + 1) { return r } }
+                return nil
+            }
+            for win in wins { if let link = walk(win, 0) { cachedLink = link; rowTitle = str(link, kAXTitleAttribute); break } }
+        }
+        return (title, rowTitle.contains("Awaiting input"))
     }
 
     /// The app's own id ("local_...") for a Claude Code session id.

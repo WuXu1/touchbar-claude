@@ -72,14 +72,15 @@ final class StatusModel {
         guard now - lastPoll >= 0.4 else { return }
         lastPoll = now
         sessions = Self.readSessions()
+        if let c = cloudSession(Date().timeIntervalSince1970) { sessions.append(c) }
         scope = computeScope()
         var m = computeMood()
-        // Claude desktop app: read its own status row so the bar's words match the screen.
+        // Claude desktop app: read its own status row so the bar's words match the screen. While you're viewing a
+        // cloud session the row is also how we know it's working, so keep an eye out for it then too.
         let desktopWorking = m == .working && (focusSession.map { s in
-            let l = meta(s.id)
-            return l.count > 2 && l[2] == ClaudeApp.desktopBundleId && DesktopSessions.shared.viewed == s.id   // the window shows its row
+            isDesktop(s.id) && DesktopSessions.shared.viewed == s.id   // the window shows its row
         } ?? false)
-        ClaudeAppText.shared.poll(active: desktopWorking)
+        ClaudeAppText.shared.poll(active: desktopWorking || DesktopSessions.shared.untrackedViewedTitle != nil)
         DesktopSessions.shared.poll()
         DesktopSessions.shared.pollView()
         if let p = preview {
@@ -237,12 +238,50 @@ final class StatusModel {
         return (desktop.isEmpty ? pool : desktop).max { $0.updated < $1.updated }
     }
 
+    // MARK: Sessions the hooks can't see (cloud)
+
+    /// A cloud session runs on Anthropic's servers, so no hook on this Mac ever hears about it. The only place it shows
+    /// is the Claude window: while you're viewing one, its status row is what "working" means (the same row a local
+    /// session shows), and its sidebar row says when it's waiting for you. From there it's treated like any session:
+    /// working, needs you, done, ready.
+    private var cloud = (title: "", state: "idle", since: 0.0, workStart: 0.0, mount: 0.0)
+    private(set) var cloudActive = false
+
+    private func cloudSession(_ now: Double) -> Session? {
+        guard let title = DesktopSessions.shared.untrackedViewedTitle else {
+            cloud = ("", "idle", 0, 0, 0)
+            cloudActive = false
+            return nil
+        }
+        if cloud.title != title { cloud = (title, "idle", 0, 0, 0) }
+        let row = ClaudeAppText.shared
+        if DesktopSessions.shared.awaitingInput {
+            if cloud.state != "waiting" { cloud.state = "waiting"; cloud.since = now; if cloud.workStart == 0 { cloud.workStart = now } }
+        } else if row.rowActive {
+            // The row appears the moment you send the prompt, which is where the app's timer starts.
+            if cloud.state != "working" { cloud.state = "working"; cloud.since = now; cloud.workStart = row.rowSince - 0.3; cloud.mount = row.rowSince }
+        } else if cloud.state == "working" || cloud.state == "waiting" {
+            cloud.state = "done"
+            cloud.since = now
+        } else if cloud.state == "done", now - cloud.since > Self.doneHold {
+            cloud.state = "idle"
+        }
+        cloudActive = cloud.state == "working" || cloud.state == "waiting"
+        var s = Session(id: "app:" + title, state: cloud.state, since: cloud.since, workStart: cloud.workStart, updated: now, tool: "")
+        s.desc = row.text ?? "Thinking"
+        s.descStart = cloud.workStart
+        s.mount = cloud.mount
+        s.turn = cloud.workStart
+        return s
+    }
+
     /// Sessions doing something right now or open and ready: the Claude app's own list (cloud sessions included)
     /// plus terminal sessions, which only the hooks know about.
     func activeSessionCount() -> Int {
         let now = Date().timeIntervalSince1970
         var n = ClaudeAppUsage.shared.usage?.active
             ?? sessions.filter { isDesktop($0.id) && ($0.state == "working" || $0.state == "waiting") && isLive($0) }.count
+        if cloudActive { n += 1 }
         n += sessions.filter { !isDesktop($0.id) && isLive($0) && ($0.state == "working" || $0.state == "waiting" || now - $0.updated < 1800) }.count
         return n
     }
@@ -250,6 +289,7 @@ final class StatusModel {
     private var desktopCache: [String: Bool] = [:]
     /// Is this session running in the Claude desktop app (as opposed to a terminal or an editor)?
     func isDesktop(_ sid: String) -> Bool {
+        if sid.hasPrefix("app:") { return true }   // a session known only from the Claude window (cloud)
         if let c = desktopCache[sid] { return c }
         let l = meta(sid)
         guard l.count > 2 else { return false }   // not known yet: don't remember
