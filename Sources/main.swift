@@ -328,9 +328,30 @@ final class StatusModel {
            let local = DesktopSessions.shared.localId(cli: sid),
            let url = URL(string: "claude://code/continue?session=\(local)") {
             NSWorkspace.shared.open(url)
+            restoreClaudeWindow()
             return
         }
-        focusApp()?.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
+        let app = focusApp()
+        app?.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
+        if app?.bundleIdentifier == ClaudeApp.desktopBundleId { restoreClaudeWindow() }
+    }
+
+    /// Opening or activating the Claude app doesn't bring back a minimised window (or an unhidden app): do both.
+    private func restoreClaudeWindow() {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: ClaudeApp.desktopBundleId).first else { return }
+        if app.isHidden { app.unhide() }
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard AXIsProcessTrusted() else { return }
+            let el = AXUIElementCreateApplication(app.processIdentifier)
+            var w: CFTypeRef?
+            AXUIElementCopyAttributeValue(el, kAXWindowsAttribute as CFString, &w)
+            for win in (w as? [AXUIElement]) ?? [] {
+                var m: CFTypeRef?
+                AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &m)
+                if (m as? Bool) == true { AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+            }
+            app.activate(options: [.activateIgnoringOtherApps])
+        }
     }
 
 
