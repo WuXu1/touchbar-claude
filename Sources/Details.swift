@@ -155,9 +155,9 @@ enum DetailsRenderer {
         }
         var first = true
         func chip(_ label: String, _ value: String, gauge pct: Double? = nil, gaugeWidth: CGFloat = 32,
-                  joined: Bool = false, maxWidth: CGFloat = .greatestFiniteMagnitude) {
+                  ring: Double? = nil, joined: Bool = false, maxWidth: CGFloat = .greatestFiniteMagnitude) {
             let room = min(maxWidth, bounds.maxX - 4 - x - (first ? 0 : joined ? 14 : 17))
-            guard room > (pct == nil ? 24 : gaugeWidth + 6 + width(value, valueFont)) else { return }
+            guard room > (pct == nil ? 24 : gaugeWidth + 6 + width(value, valueFont)) + (ring == nil ? 0 : 20) else { return }
             if joined && !first {   // same group as the previous one: no divider
                 x += 14
             } else if !first {
@@ -170,14 +170,15 @@ enum DetailsRenderer {
             text(label, labelFont, NSColor(white: 1, alpha: 0.45), at: NSPoint(x: x, y: bounds.minY + 1), maxWidth: room)
             if let pct { gauge(c, x: x, y: bounds.minY + 18, pct: pct, width: gaugeWidth) }
             text(value, valueFont, .white, at: NSPoint(x: vx, y: bounds.minY + 13), maxWidth: room - (vx - x))
-            x += min(room, ceil(max(width(label, labelFont), vx - x + width(value, valueFont))))
+            if let ring { DetailsRenderer.ring(c, center: CGPoint(x: vx + width(value, valueFont) + 14, y: bounds.minY + 20.5), fraction: ring) }
+            x += min(room, ceil(max(width(label, labelFont), vx - x + width(value, valueFont) + (ring == nil ? 0 : 20))))
         }
 
         if !d.model.isEmpty { chip(d.effort.isEmpty ? "MODEL" : "MODEL · \(d.effort.uppercased())", d.modelName, maxWidth: 110) }
         if d.contextTokens > 0 {
             let limit = l?.contextLimit ?? Settings.contextWindow(model: d.model, tokens: d.contextTokens)
             chip("CONTEXT", "\(compactTokens(d.contextTokens)) / \(compactTokens(limit))",
-                 gauge: Double(d.contextTokens) / Double(limit))
+                 ring: Double(d.contextTokens) / Double(limit))
         }
         // Plan limits: one group, each a progress bar with its label and reset time on top.
         func limit(_ name: String, _ used: Double, _ reset: Double, joined: Bool) {
