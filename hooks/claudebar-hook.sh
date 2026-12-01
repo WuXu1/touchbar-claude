@@ -5,6 +5,12 @@
 # Must stay silent on stdout (UserPromptSubmit output would be added to the prompt).
 
 state="$1"
+
+# Only Claude itself: ignore headless `claude -p` / SDK runs and anything launched from opencode.
+[ "${CLAUDE_CODE_ENTRYPOINT:-}" = "sdk-cli" ] && exit 0
+case "${__CFBundleIdentifier:-}" in *[Oo]pen[Cc]ode*) exit 0 ;; esac
+# The moment this hook started: row and turn times come from here, not from after the slow lookups below.
+now_hi=$(perl -MTime::HiRes=time -e 'printf "%.3f", time' 2>/dev/null || date +%s)
 dir="$HOME/.claude/claudebar/sessions"
 mkdir -p "$dir" 2>/dev/null
 
@@ -52,20 +58,67 @@ GIT
     case "$common" in /*/.git) common=${common%/.git}; project=${common##*/} ;; esac   # worktree: name the main repository
     case "$ref" in refs/heads/*) branch=${ref#refs/heads/} ;; esac                     # otherwise not on a branch
   fi
-  # Line 7: the project's own slash commands and skills (names only), for the Touch Bar command list.
-  # Listed here for the same reason: the app reading the project folder could bring up a permission prompt.
-  pcmds=""
-  for root in "$cwd" "$top"; do
-    [ -n "$root" ] || continue
-    for cf in "$root"/.claude/commands/*.md; do [ -f "$cf" ] && { n=${cf##*/}; pcmds="$pcmds ${n%.md}"; }; done
-    for cf in "$root"/.claude/skills/*/SKILL.md; do [ -f "$cf" ] && { n=${cf%/SKILL.md}; pcmds="$pcmds ${n##*/}"; }; done
-    [ "$top" = "$cwd" ] && break
-  done
+  pcmds=""   # line 7 used to list slash commands; kept (empty) so the lines after it stay where they were
   # Line 8: how Claude Code was started (cli, claude-vscode, claude-desktop...), so the Touch Bar can
   # leave out terminal-only commands where there's no terminal (the VS Code panel, the Claude app).
   entry=$(printf '%s' "${CLAUDE_CODE_ENTRYPOINT:-}" | tr -cd 'A-Za-z0-9._-')
   printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$transcript" "$cwd" "$app" "$chain" "$project" "$branch" "${pcmds# }" "$entry" > "$meta/$sid"
 fi
+
+# What Claude is doing right now, for the Touch Bar's live line, worded like the Claude app's own status row:
+# ~/.claude/claudebar/desc/<sid> = "tools-running\ntext". (The timer is the turn's, from the session file.)
+descdir="$HOME/.claude/claudebar/desc"
+event=$(field hook_event_name)
+label() {
+  case "$1" in
+    "") echo "Thinking" ;;
+    Bash|BashOutput|KillShell) echo "Running a command" ;;
+    Edit|MultiEdit|Write|NotebookEdit) echo "Editing files" ;;
+    Read) echo "Reading files" ;;
+    Grep|Glob|LS) echo "Searching the code" ;;
+    WebFetch|WebSearch) echo "Browsing the web" ;;
+    Task|Agent) echo "Running a subagent" ;;
+    TodoWrite) echo "Planning" ;;
+    mcp__*) echo "Using a tool" ;;
+    *) echo "$1" ;;
+  esac
+}
+[ -f "$HOME/.claude/claudebar/debug" ] && echo "$now_hi $sid $event $tool" >> "$HOME/.claude/claudebar/hook.log"
+# desc file: line 1 tools running, 2 the words, 3 when this row started (the app's row animations restart then),
+# 4 when the turn started (the app's timer counts from there).
+running=0; mount=$now_hi; turn=$now_hi
+if [ -f "$descdir/$sid" ]; then
+  running=$(sed -n 1p "$descdir/$sid" | tr -cd '0-9'); [ -z "$running" ] && running=0
+  mount=$(sed -n 3p "$descdir/$sid"); [ -z "$mount" ] && mount=$now_hi
+  turn=$(sed -n 4p "$descdir/$sid"); [ -z "$turn" ] && turn=$now_hi
+fi
+case "$event" in
+  PreToolUse)
+    running=$((running + 1))
+    text=$(label "$tool")
+    # The tool's own description (Bash, subagents) when it's the only thing running, as the Claude app does.
+    if [ "$running" -le 1 ]; then
+      case "$tool" in Bash|Task|Agent)
+        d=$(field tool_input.description); case "$d" in *"Could not extract"*) d="" ;; esac
+        d=$(printf '%s' "$d" | head -n1 | tr -d '\000-\037' | cut -c1-120)
+        [ -n "$d" ] && text="$d" ;;
+      esac
+    fi
+    mkdir -p "$descdir" 2>/dev/null
+    printf '%s\n%s\n%s\n%s\n' "$running" "$text" "$now_hi" "$turn" > "$descdir/$sid"
+    ;;
+  PostToolUse)
+    running=$((running - 1)); [ "$running" -lt 0 ] && running=0
+    mkdir -p "$descdir" 2>/dev/null
+    if [ "$running" -eq 0 ]; then printf '0\nThinking\n%s\n%s\n' "$now_hi" "$turn" > "$descdir/$sid"
+    else printf '%s\n%s\n%s\n%s\n' "$running" "$(sed -n 2p "$descdir/$sid")" "$mount" "$turn" > "$descdir/$sid"; fi
+    ;;
+  UserPromptSubmit)
+    mkdir -p "$descdir" 2>/dev/null
+    printf '0\nThinking\n%s\n%s\n' "$now_hi" "$now_hi" > "$descdir/$sid"
+    ;;
+  Stop|SessionEnd|SessionStart) rm -f "$descdir/$sid" ;;
+esac
 
 if [ "$state" = "end" ]; then
   rm -f "$f" "$HOME/.claude/claudebar/meta/$sid"
@@ -81,7 +134,7 @@ fi
 since=$now; work=$now
 case "$state" in
   working)
-    if [ "$pstate" = "working" ] || [ "$pstate" = "waiting" ]; then work=$pwork; fi
+    if [ "$event" != "UserPromptSubmit" ] && { [ "$pstate" = "working" ] || [ "$pstate" = "waiting" ]; }; then work=$pwork; fi
     [ "$pstate" = "working" ] && since=$psince
     ;;
   waiting|done)

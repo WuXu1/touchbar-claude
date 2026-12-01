@@ -1,6 +1,10 @@
 import Cocoa
 import Darwin
 
+enum ClaudeApp {
+    static let desktopBundleId = "com.anthropic.claudefordesktop"
+}
+
 /// Is Claude running? The Claude desktop app, or Claude Code in a terminal (or an editor).
 /// Touchbar Claude shows itself only while one is, and tucks itself away when they've all quit.
 enum ClaudePresence {
@@ -10,7 +14,7 @@ enum ClaudePresence {
 
     static func isRunning() -> Bool {
         if !ignoreDesktop,
-           !NSRunningApplication.runningApplications(withBundleIdentifier: CommandCatalog.desktopBundleId).isEmpty { return true }
+           !NSRunningApplication.runningApplications(withBundleIdentifier: ClaudeApp.desktopBundleId).isEmpty { return true }
         return cliRunning()
     }
 
@@ -47,8 +51,30 @@ enum ClaudePresence {
         guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return false }
         let path = String(cString: buf)
         if ignoreDesktop, path.contains("/Claude.app/") || path.contains("/Application Support/Claude/") { return false }
-        if isClaude(path) { return true }
+        if isClaude(path) { return !isHeadlessOrOpenCode(pid) }
         return path.hasSuffix("/node") && arguments(pid).contains { $0.contains("claude-code") || $0.hasSuffix("/claude") }
+    }
+
+    /// `claude -p` (print / SDK mode), or anything running under opencode: not the Claude the bar is for.
+    private static func isHeadlessOrOpenCode(_ pid: pid_t) -> Bool {
+        let args = arguments(pid)
+        if args.contains("-p") || args.contains("--print") { return true }
+        var p = pid
+        for _ in 0..<25 {
+            p = parentPid(p)
+            guard p > 1 else { break }
+            var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+            if proc_pidpath(p, &buf, UInt32(buf.count)) > 0, String(cString: buf).lowercased().contains("opencode") { return true }
+        }
+        return false
+    }
+
+    private static func parentPid(_ pid: pid_t) -> pid_t {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return 0 }
+        return info.kp_eproc.e_ppid
     }
 
     static func isClaude(_ path: String) -> Bool {

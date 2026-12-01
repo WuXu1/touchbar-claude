@@ -146,8 +146,8 @@ enum DetailsRenderer {
     private static let labelFont = NSFont.systemFont(ofSize: 9, weight: .semibold)
     private static let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
 
-    static func draw(_ c: CGContext, bounds: CGRect, details d: SessionDetails?, limits l: Limits?) {
-        var x = bounds.minX + 54
+    static func draw(_ c: CGContext, bounds: CGRect, details d: SessionDetails?, limits l: Limits?, leading: CGFloat = 54) {
+        var x = bounds.minX + leading
         guard let d, d != SessionDetails() else {
             text("No details for this session yet", NSFont.systemFont(ofSize: 12), .init(white: 1, alpha: 0.6),
                  at: NSPoint(x: x, y: bounds.midY - 8))
@@ -175,12 +175,9 @@ enum DetailsRenderer {
 
         if !d.model.isEmpty { chip(d.effort.isEmpty ? "MODEL" : "MODEL · \(d.effort.uppercased())", d.modelName, maxWidth: 110) }
         if d.contextTokens > 0 {
-            if let limit = l?.contextLimit {
-                chip("CONTEXT", "\(compactTokens(d.contextTokens))/\(compactTokens(limit))",
-                     gauge: Double(d.contextTokens) / Double(limit))
-            } else {
-                chip("CONTEXT", compactTokens(d.contextTokens))
-            }
+            let limit = l?.contextLimit ?? Settings.contextWindow(model: d.model, tokens: d.contextTokens)
+            chip("CONTEXT", "\(compactTokens(d.contextTokens)) / \(compactTokens(limit))",
+                 gauge: Double(d.contextTokens) / Double(limit))
         }
         // Plan limits: one group, each a progress bar with its label and reset time on top.
         func limit(_ name: String, _ used: Double, _ reset: Double, joined: Bool) {
@@ -203,16 +200,50 @@ enum DetailsRenderer {
         return m >= 60 ? "\(m / 60)h\(m % 60)m" : "\(m)m"
     }
 
+    /// Green with plenty left, then yellow, orange and red as the limit gets close.
+    static func usageColor(_ used: Double) -> CGColor {
+        let stops: [(Double, (CGFloat, CGFloat, CGFloat))] = [
+            (0.00, (0.40, 0.82, 0.47)),   // green
+            (0.45, (0.40, 0.82, 0.47)),
+            (0.60, (0.96, 0.80, 0.28)),   // yellow
+            (0.75, (0.96, 0.80, 0.28)),
+            (0.82, (0.97, 0.58, 0.25)),   // orange
+            (0.90, (0.97, 0.58, 0.25)),
+            (0.96, (0.92, 0.34, 0.33)),   // red
+        ]
+        let p = min(1, max(0, used))
+        var lo = stops[0], hi = stops[stops.count - 1]
+        for i in 0..<(stops.count - 1) where p >= stops[i].0 && p <= stops[i + 1].0 { lo = stops[i]; hi = stops[i + 1] }
+        if p >= hi.0 { return CGColor(srgbRed: hi.1.0, green: hi.1.1, blue: hi.1.2, alpha: 1) }
+        let f = CGFloat((p - lo.0) / max(0.0001, hi.0 - lo.0))
+        return CGColor(srgbRed: lo.1.0 + (hi.1.0 - lo.1.0) * f, green: lo.1.1 + (hi.1.1 - lo.1.1) * f,
+                       blue: lo.1.2 + (hi.1.2 - lo.1.2) * f, alpha: 1)
+    }
+
     static func gauge(_ c: CGContext, x: CGFloat, y: CGFloat, pct: Double, width w: CGFloat = 32) {
-        let h: CGFloat = 6
+        let h: CGFloat = 6, r = h / 2
         c.setFillColor(CGColor(gray: 1, alpha: 0.18))
-        c.fill(CGRect(x: x, y: y, width: w, height: h))
+        c.addPath(CGPath(roundedRect: CGRect(x: x, y: y, width: w, height: h), cornerWidth: r, cornerHeight: r, transform: nil))
+        c.fillPath()
         let p = min(1, max(0, pct))
-        let color: CGColor = p < 0.6 ? CGColor(srgbRed: 0.55, green: 0.82, blue: 0.49, alpha: 1)
-            : p < 0.85 ? CGColor(srgbRed: 0.95, green: 0.76, blue: 0.31, alpha: 1)
-            : CGColor(srgbRed: 0.91, green: 0.40, blue: 0.36, alpha: 1)
-        c.setFillColor(color)
-        c.fill(CGRect(x: x, y: y, width: max(1, w * CGFloat(p)), height: h))
+        c.setFillColor(usageColor(p))
+        c.addPath(CGPath(roundedRect: CGRect(x: x, y: y, width: max(h, w * CGFloat(p)), height: h), cornerWidth: r, cornerHeight: r, transform: nil))
+        c.fillPath()
+    }
+
+    /// The Claude app's little progress ring: a faint track with a blue arc from the top, clockwise.
+    static func ring(_ c: CGContext, center: CGPoint, radius: CGFloat = 6, fraction: Double) {
+        c.saveGState()
+        c.setLineWidth(2.2)
+        c.setLineCap(.round)
+        c.setStrokeColor(CGColor(gray: 1, alpha: 0.22))
+        c.addArc(center: center, radius: radius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
+        c.strokePath()
+        let f = min(1, max(0.015, fraction))
+        c.setStrokeColor(CGColor(srgbRed: 0.27, green: 0.56, blue: 0.98, alpha: 1))
+        c.addArc(center: center, radius: radius, startAngle: -.pi / 2, endAngle: -.pi / 2 + .pi * 2 * CGFloat(f), clockwise: false)
+        c.strokePath()
+        c.restoreGState()
     }
 
     static func text(_ s: String, _ f: NSFont, _ col: NSColor, at p: NSPoint, maxWidth: CGFloat = .greatestFiniteMagnitude) {

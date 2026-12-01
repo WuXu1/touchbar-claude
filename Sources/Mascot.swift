@@ -29,6 +29,8 @@ struct Scene {
     var t: Double          // seconds since this mood started
     var title: String
     var subtitle: String
+    var live = false       // working: title is what Claude is doing right now, subtitle its elapsed time
+    var shimmerT: Double?  // seconds from the centre of the text's shine sweep (nil: free-running)
 }
 
 // MARK: - Geometry & palette
@@ -58,7 +60,9 @@ private func rgb(_ v: UInt32) -> CGColor {
 }
 
 private enum C {
-    static let clay = rgb(0xD97757)
+    // The Claude app's orange as the Touch Bar shows it: the bar lifts colours, so asking for (230,113,80) comes out
+    // as the (225,140,108) the app's own orbs have on a Mac screen. (D97757 looked paler.)
+    static let clay = rgb(0xE67150)
     static let eye = rgb(0x2A1B16)
     static let wood = rgb(0x8A5A3B)
     static let steel = rgb(0xA7AFB8)
@@ -369,16 +373,18 @@ private func viewTop(_ sc: Scene) -> CGFloat {
 
 enum Renderer {
     /// Draws the scene into `bounds` of a flipped view.
-    static func draw(_ c: CGContext, bounds: CGRect, scene: Scene, compact: Bool) {
+    static func draw(_ c: CGContext, bounds: CGRect, scene: Scene, compact: Bool, withText: Bool = true,
+                     withMascot: Bool = true, centered: Bool = false) {
         let s0 = bounds.height / G.viewUnits
         let top = viewTop(scene)
         let s = bounds.height / (G.ground + 3 - top)
         let keepCentre = G.body.midX * (s0 - s)     // zooming keeps the mascot centred where it was
-        let x0: CGFloat = (compact ? bounds.minX + 2 + 10 * s0 : bounds.minX + 8 + 22 * s0) + keepCentre
+        let x0: CGFloat = centered ? bounds.midX - G.body.midX * s : bounds.minX + 3 + keepCentre
 
-        if !compact {
-            drawText(scene, x: bounds.minX + 8 + 22 * s0 + 206 * s0 + 10, maxX: bounds.maxX - 6, bounds: bounds)
+        if !compact && withText {
+            drawText(scene, x: bounds.minX + (withMascot ? 3 + 206 * s0 + 10 : 0), maxX: bounds.maxX - 6, bounds: bounds)
         }
+        guard withMascot else { return }
 
         c.saveGState()
         c.clip(to: bounds)
@@ -746,6 +752,15 @@ enum Renderer {
 
     static var workingTitleWidth: CGFloat = 82
 
+    /// The small ">" the Claude app puts after the time.
+    private static func drawArrow(_ c: CGContext, x: CGFloat, midY: CGFloat) {
+        guard let a = TextImage.arrow else { return }
+        TextImage.draw(a, in: c, at: CGPoint(x: x, y: midY - a.h / 2), alpha: 0.45)
+    }
+
+    private static let liveFont = NSFont.systemFont(ofSize: 14, weight: .regular)
+    private static let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .regular)
+
     private static func drawText(_ sc: Scene, x: CGFloat, maxX: CGFloat, bounds: CGRect) {
         let title = NSAttributedString(string: sc.title, attributes: [
             .font: NSFont.systemFont(ofSize: 14, weight: .semibold),
@@ -760,12 +775,257 @@ enum Renderer {
         ])
         let th = title.size().height
         let y = bounds.midY - th / 2
-        title.draw(at: NSPoint(x: x, y: y))
+        if !sc.live { title.draw(at: NSPoint(x: x, y: y)) }
         // While working, the subtitle sits after a fixed column (wide enough for the longest
         // spinner verb plus "..."), so it doesn't jump as the words and dots change.
+        if sc.live, let c = NSGraphicsContext.current?.cgContext {
+            // Like the Claude app: spinner, "what it's doing" with a shine sweeping across it, then the time.
+            // The words and the time are drawn into images once (when they change); a frame only places them.
+            guard let time = TextImage.make(sc.subtitle, font: timeFont) else { return }
+            var x = x
+            if Settings.spinner {
+                // The Claude app's own loading animation (recorded from it, see SpinnerSheet), left of the text.
+                SpinnerFrames.draw(at: sc.t, in: NSRect(x: x, y: bounds.midY - 10, width: 20, height: 20))
+                x += 32   // the app leaves ~15.5 pt of ink between the dots and the words
+            }
+            let room = max(0, maxX - x - time.w - 16 - 14)   // the app's gaps: 18.5 pt of ink between words and time, 9 to the arrow
+            guard let words = TextImage.make(TextImage.fit(sc.title, font: liveFont, width: room), font: liveFont) else { return }
+            let textW = words.w
+            let tau = sc.shimmerT ?? Shimmer.tau(now: sc.t, peak: Shimmer.peakDelay)
+            let shine = Settings.shine
+            let top = bounds.midY - words.h / 2
+
+            if let m = TextMorph.step(sc.title, width: textW, now: CACurrentMediaTime()),
+               let old = TextImage.make(TextImage.fit(m.prev, font: liveFont, width: room), font: liveFont) {
+                // One phrase gives way to the next: the old words are cut away from the right as they fade and
+                // lift, the new ones rise in underneath, and the time slides along with the changing width.
+                let ew = old.w + (textW - old.w) * CGFloat(m.e)
+                let clip = CGRect(x: x, y: bounds.minY, width: ew + 1, height: bounds.height)
+                // The new words are readable within a tenth of a second; the old ones are gone by the halfway point.
+                func smooth(_ v: Double) -> Double { let t = min(1, max(0, v)); return t * t * (3 - 2 * t) }
+                TextImage.draw(old, in: c, at: CGPoint(x: x, y: top - 5 * CGFloat(m.e)), alpha: 0.68 * (1 - smooth(m.p / 0.45)), clip: clip)
+                TextImage.draw(words, in: c, at: CGPoint(x: x, y: top + 7 * CGFloat(1 - m.e)), alpha: 0.68 * smooth(m.p / 0.4), clip: clip)
+                TextImage.draw(time, in: c, at: CGPoint(x: x + ew + 16, y: bounds.midY - time.h / 2), alpha: 0.55)
+                drawArrow(c, x: x + ew + 16 + time.w + 5, midY: bounds.midY)
+            } else {
+                if shine {
+                    TextImage.draw(words, in: c, at: CGPoint(x: x, y: top), alpha: 0.68)
+                    // The shine: the same words, brighter, through a band of thin strips whose brightness follows the sweep.
+                    let strips = 28
+                    for k in 0..<strips {
+                        let g = Shimmer.gain(at: (Double(k) + 0.5) / Double(strips), tau: tau)
+                        if g < 0.03 { continue }
+                        // Strip edges on the Touch Bar's half-point pixel grid, so neighbours meet without a seam.
+                        let l = ((x + textW * CGFloat(k) / CGFloat(strips)) * 2).rounded(.down) / 2
+                        let r = k == strips - 1 ? x + textW + 1 : ((x + textW * CGFloat(k + 1) / CGFloat(strips)) * 2).rounded(.down) / 2
+                        TextImage.draw(words, in: c, at: CGPoint(x: x, y: top), alpha: 0.84 * g,
+                                       clip: CGRect(x: l, y: top - 2, width: r - l, height: words.h + 4))
+                    }
+                } else {
+                    TextImage.draw(words, in: c, at: CGPoint(x: x, y: top), alpha: 0.78)
+                }
+                TextImage.draw(time, in: c, at: CGPoint(x: x + textW + 16, y: bounds.midY - time.h / 2), alpha: 0.55)
+                drawArrow(c, x: x + textW + 16 + time.w + 5, midY: bounds.midY)
+            }
+            return
+        }
         let titleCol = sc.mood == .working ? workingTitleWidth : title.size().width
         let subX = x + titleCol + 10
         sub.draw(with: NSRect(x: subX, y: y + (th - sub.size().height) / 2 + 0.5, width: max(0, maxX - subX), height: sub.size().height),
                  options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
+}
+
+// MARK: - The Claude app's loading animation
+
+enum SpinnerFrames {
+    private static let images: [CGImage] = {
+        guard let data = Data(base64Encoded: SpinnerSheet.base64),
+              let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let sheet = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return [] }
+        let c = SpinnerSheet.cell
+        return (0..<SpinnerSheet.frames).compactMap { k in
+            sheet.cropping(to: CGRect(x: (k % SpinnerSheet.columns) * c, y: (k / SpinnerSheet.columns) * c, width: c, height: c))
+        }
+    }()
+
+    /// The frame for `t` seconds into the loop, drawn into `rect` of a flipped view.
+    static func draw(at t: Double, in rect: NSRect) {
+        guard !images.isEmpty else { return }
+        let phase = t.truncatingRemainder(dividingBy: SpinnerSheet.loop) / SpinnerSheet.loop
+        let img = images[min(images.count - 1, Int(phase * Double(images.count)))]
+        guard let c = NSGraphicsContext.current?.cgContext else { return }
+        c.saveGState()
+        c.translateBy(x: rect.minX, y: rect.maxY)
+        c.scaleBy(x: 1, y: -1)
+        c.draw(img, in: CGRect(x: 0, y: 0, width: rect.width, height: rect.height))
+        c.restoreGState()
+    }
+}
+
+
+// MARK: - The shine on the Claude app's status text
+
+/// A bright band that sweeps left to right over the status words, as in the Claude app. Measured from the app:
+/// every 3.0 s, crossing the text in about 1.8 s however long it is (the band scales with the text's width),
+/// quick through the middle and lingering at the edges. The sweep restarts when a tool starts, about 1.7 s
+/// before its brightest moment, and carries on through the "Thinking" gaps.
+enum Shimmer {
+    static let period = 3.0
+    static let peakDelay = 1.76   // from a tool's start to the sweep's middle
+    static let sigma = 0.21       // band half-width as a fraction of the text
+
+    /// Where the band's centre is (0 = left edge of the text, 1 = right edge), `tau` seconds from the sweep's middle.
+    static func center(_ tau: Double) -> Double {
+        let u = min(1, max(0, (tau + 0.94) / 1.8))
+        return -0.6 + 2.0 * (u * u * u * (6 * u * u - 15 * u + 10))
+    }
+
+    static func gain(at x: Double, tau: Double) -> Double {
+        let d = x - center(tau)
+        return exp(-d * d / (2 * sigma * sigma))
+    }
+
+    static func tau(now: Double, peak: Double) -> Double {
+        var r = (now - peak + period / 2).truncatingRemainder(dividingBy: period)
+        if r < 0 { r += period }
+        return r - period / 2
+    }
+
+    private static var cache: [String: (centers: [CGFloat], width: CGFloat)] = [:]
+
+    /// Where each character sits (its centre, in points from the text's left) and how wide the whole text is.
+    static func layout(_ text: String, _ font: NSFont) -> (centers: [CGFloat], width: CGFloat) {
+        if let c = cache[text] { return c }
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
+        let n = text.utf16.count
+        var centers: [CGFloat] = []
+        for i in 0..<n {
+            let a = CTLineGetOffsetForStringIndex(line, i, nil), b = CTLineGetOffsetForStringIndex(line, i + 1, nil)
+            centers.append((a + b) / 2)
+        }
+        let r = (centers: centers, width: CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)))
+        if cache.count > 200 { cache.removeAll() }
+        cache[text] = r
+        return r
+    }
+}
+
+
+// MARK: - Changing the words
+
+/// The Claude app doesn't snap from "Thinking" to "Running a command": about 0.3 s, the old words are cut away from
+/// the right as they fade, the new ones rise in underneath, and the timer glides to its new place.
+enum TextMorph {
+    static let duration = 0.28
+    private static var current = ""
+    private static var currentW: CGFloat = 0
+    private static var previous = ""
+    private static var previousW: CGFloat = 0
+    private static var started = -10.0
+    private static var lastDraw = -10.0
+    /// True while one phrase is giving way to the next, or a change has just arrived (the bar draws at 60 frames a
+    /// second meanwhile, starting that very frame).
+    private static var moving = false
+    private static var kickedUntil = 0.0
+    static var isMoving: Bool { moving || CACurrentMediaTime() < kickedUntil }
+    static func kick() { kickedUntil = CACurrentMediaTime() + 0.45 }
+
+    /// Call each frame with the words showing now. Non-nil while one phrase is giving way to the next.
+    static func step(_ text: String, width: CGFloat, now: Double) -> (e: Double, p: Double, prev: String, prevW: CGFloat)? {
+        if text != current {
+            if !current.isEmpty, now - lastDraw < 1 { previous = current; previousW = currentW; started = now }
+            current = text
+        }
+        currentW = width
+        lastDraw = now
+        let p = (now - started) / duration
+        moving = p < 1 && !previous.isEmpty
+        guard p < 1, !previous.isEmpty else { return nil }
+        let e = p < 0.5 ? 2 * p * p : 1 - 2 * (1 - p) * (1 - p)
+        return (e, p, previous, previousW)
+    }
+}
+
+
+// MARK: - Text drawn once
+
+/// A phrase rendered into an image the first time it's needed. Laying out and styling text 60 times a second is
+/// what made the bar use a third of a core; placing an image is almost free.
+enum TextImage {
+    struct Img { let cg: CGImage; let w: CGFloat; let h: CGFloat }
+    private static var cache: [String: Img] = [:]
+
+    private static func render(_ size: CGSize, _ body: () -> Void) -> CGImage? {
+        let scale: CGFloat = 2
+        guard let ctx = CGContext(data: nil, width: Int(size.width * scale), height: Int(size.height * scale), bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.scaleBy(x: scale, y: scale)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        body()
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
+    }
+
+    /// White text (the alpha when drawing sets how bright).
+    static func make(_ text: String, font: NSFont) -> Img? {
+        let key = "\(font.fontName)|\(font.pointSize)|\(text)"
+        if let c = cache[key] { return c }
+        let attr = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.white])
+        let sz = attr.size()
+        let w = ceil(sz.width) + 2, h = ceil(sz.height) + 2
+        guard let cg = render(CGSize(width: w, height: h), { attr.draw(at: NSPoint(x: 1, y: 1)) }) else { return nil }
+        if cache.count > 120 { cache.removeAll() }
+        let img = Img(cg: cg, w: w - 2, h: h)   // w without the 1 pt margins: callers lay out by text width
+        cache[key] = img
+        return img
+    }
+
+    /// The text cut short with "…" so it fits in `width`.
+    static func fit(_ text: String, font: NSFont, width: CGFloat) -> String {
+        func w(_ s: String) -> CGFloat { NSAttributedString(string: s, attributes: [.font: font]).size().width }
+        let key = "fit|\(font.pointSize)|\(Int(width))|\(text)"
+        if let c = fitCache[key] { return c }
+        var out = text
+        if w(text) > width {
+            var n = text.count
+            while n > 1 {
+                n -= 1
+                let t = String(text.prefix(n)).trimmingCharacters(in: .whitespaces) + "…"
+                if w(t) <= width { out = t; break }
+                out = t
+            }
+        }
+        if fitCache.count > 200 { fitCache.removeAll() }
+        fitCache[key] = out
+        return out
+    }
+    private static var fitCache: [String: String] = [:]
+
+    /// Draws `img` with its top-left at `p` of a flipped view's context.
+    static func draw(_ img: Img, in c: CGContext, at p: CGPoint, alpha: CGFloat, clip: CGRect? = nil) {
+        c.saveGState()
+        if let clip { c.clip(to: clip) }
+        c.setAlpha(alpha)
+        c.translateBy(x: p.x - 1, y: p.y + img.h)
+        c.scaleBy(x: 1, y: -1)
+        c.draw(img.cg, in: CGRect(x: 0, y: 0, width: img.w + 2, height: img.h))
+        c.restoreGState()
+    }
+
+    /// The ">" after the time, tinted white (drawn dimmer by its caller).
+    static let arrow: Img? = {
+        guard let sym = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .medium)) else { return nil }
+        let w = ceil(sym.size.width), h = ceil(sym.size.height)
+        guard let cg = render(CGSize(width: w + 2, height: h + 2), {
+            let r = NSRect(x: 1, y: 1, width: w, height: h)
+            sym.draw(in: r)
+            NSColor.white.set()
+            r.fill(using: .sourceAtop)
+        }) else { return nil }
+        return Img(cg: cg, w: w, h: h + 2)
+    }()
 }

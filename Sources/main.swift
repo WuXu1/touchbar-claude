@@ -26,6 +26,14 @@ enum PrivateTouchBar {
     }
 
     static func present(_ bar: NSTouchBar, trayId: NSTouchBarItem.Identifier) {
+        // The placement: variant (what Pock and MTMR use) is the one that honours "no close box".
+        let psel = NSSelectorFromString("presentSystemModalTouchBar:placement:systemTrayItemIdentifier:")
+        let placement = UserDefaults.standard.object(forKey: "tbPlacement") as? Int ?? 0
+        if placement >= 0, let m = class_getClassMethod(NSTouchBar.self, psel) {
+            typealias P = @convention(c) (AnyClass, Selector, NSTouchBar, Int, NSString) -> Void
+            unsafeBitCast(method_getImplementation(m), to: P.self)(NSTouchBar.self, psel, bar, placement, trayId.rawValue as NSString)
+            return
+        }
         let sel = NSSelectorFromString("presentSystemModalTouchBar:systemTrayItemIdentifier:")
         guard let m = class_getClassMethod(NSTouchBar.self, sel) else { return }
         typealias F = @convention(c) (AnyClass, Selector, NSTouchBar, NSString) -> Void
@@ -43,7 +51,7 @@ enum PrivateTouchBar {
 // MARK: - Status model (reads the files the Claude Code hook writes)
 
 final class StatusModel {
-    struct Session { var id: String; var state: String; var since: Double; var workStart: Double; var updated: Double; var tool: String }
+    struct Session { var id: String; var state: String; var since: Double; var workStart: Double; var updated: Double; var tool: String; var desc = ""; var descStart = 0.0; var mount = 0.0; var turn = 0.0 }
 
     static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar/sessions")
     static let doneHold: Double = 60         // wave the flag this long, then go back to idle
@@ -58,10 +66,22 @@ final class StatusModel {
 
     func tick() {
         let now = CACurrentMediaTime()
+        // Switching session in the Claude app shouldn't wait for the next look at the session files.
+        let viewedNow = DesktopSessions.shared.viewed
+        if viewedNow != seenViewed { seenViewed = viewedNow; lastPoll = 0 }
         guard now - lastPoll >= 0.4 else { return }
         lastPoll = now
         sessions = Self.readSessions()
+        scope = computeScope()
         var m = computeMood()
+        // Claude desktop app: read its own status row so the bar's words match the screen.
+        let desktopWorking = m == .working && (focusSession.map { s in
+            let l = meta(s.id)
+            return l.count > 2 && l[2] == ClaudeApp.desktopBundleId && DesktopSessions.shared.viewed == s.id   // the window shows its row
+        } ?? false)
+        ClaudeAppText.shared.poll(active: desktopWorking)
+        DesktopSessions.shared.poll()
+        DesktopSessions.shared.pollView()
         if let p = preview {
             if now < p.until { m = p.mood } else { preview = nil }
         }
@@ -90,22 +110,104 @@ final class StatusModel {
         for f in files where !f.hasPrefix(".") {
             let url = dir.appendingPathComponent(f)
             guard let s = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            if !isClaudeSession(f) { continue }
             let parts = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ", maxSplits: 4).map(String.init)
             guard parts.count >= 4, let since = Double(parts[1]), let ws = Double(parts[2]), let up = Double(parts[3]) else { continue }
             if now - up > 12 * 3600 { try? fm.removeItem(at: url); continue }   // abandoned session
-            out.append(Session(id: f, state: parts[0], since: since, workStart: ws, updated: up, tool: parts.count > 4 ? parts[4] : ""))
+            var sess = Session(id: f, state: parts[0], since: since, workStart: ws, updated: up, tool: parts.count > 4 ? parts[4] : "")
+            if sess.state == "working" {
+                let d = dir.deletingLastPathComponent().appendingPathComponent("desc/\(f)")
+                if let t = try? String(contentsOf: d, encoding: .utf8) {
+                    let l = t.components(separatedBy: "\n")
+                    if l.count > 1, !l[1].isEmpty { sess.desc = l[1]; sess.descStart = ws }   // the Claude app's timer runs from your prompt
+                    if l.count > 2, let m = Double(l[2]) { sess.mount = m }   // when the Claude app started this row
+                    if l.count > 3, let t = Double(l[3]) { sess.turn = t }    // and when your prompt went in
+                }
+            }
+            out.append(sess)
         }
         return out
     }
 
+    /// Claude only: not a headless `claude -p` / SDK run, and not one launched from opencode.
+    private static func isClaudeSession(_ sid: String) -> Bool {
+        let url = dir.deletingLastPathComponent().appendingPathComponent("meta/\(sid)")
+        guard let lines = (try? String(contentsOf: url, encoding: .utf8))?.components(separatedBy: "\n") else { return true }
+        if lines.count > 2, lines[2].lowercased().contains("opencode") { return false }
+        if lines.count > 7, lines[7] == "sdk-cli" { return false }
+        return true
+    }
+
+    /// The sessions the bar is about, recomputed every tick and whenever you switch session.
+    /// - Exactly one session is active (working, or waiting for you): that one, whichever you're looking at.
+    /// - Several are: the one you last viewed (the one you're on if it's active, else the most recently viewed).
+    /// - None: the one you're viewing, so the bar shows its state; if it isn't one the hooks know, all of them.
+    private var scope: [Session] = []
+    private var effectiveScope: [Session] { scope.isEmpty ? sessions : scope }
+    private var seenViewed: String?
+
+    private func computeScope() -> [Session] {
+        guard Settings.followViewed else { return sessions }
+        let now = Date().timeIntervalSince1970
+        let active = sessions.filter { s in
+            s.state == "waiting" || (s.state == "working" && now - s.updated < Self.staleWorking && isLive(s))
+        }
+        let viewed = DesktopSessions.shared.viewed
+        switch active.count {
+        case 0:
+            if let v = viewed, let s = sessions.first(where: { $0.id == v }) { return [s] }
+            return sessions
+        case 1:
+            return active
+        default:
+            if let v = viewed, let s = active.first(where: { $0.id == v }) { return [s] }
+            let best = active.max { a, b in
+                let fa = DesktopSessions.shared.focusedAt(cli: a.id) ?? 0, fb = DesktopSessions.shared.focusedAt(cli: b.id) ?? 0
+                return fa != fb ? fa < fb : a.updated < b.updated
+            }
+            return best.map { [$0] } ?? active
+        }
+    }
+
     var working: [Session] {
         let now = Date().timeIntervalSince1970
-        return sessions.filter { $0.state == "working" && now - $0.updated < Self.staleWorking }
+        return effectiveScope.filter { $0.state == "working" && now - $0.updated < Self.staleWorking && isLive($0) }
     }
-    var waiting: [Session] { sessions.filter { $0.state == "waiting" } }
+
+    // Esc / Stop in Claude doesn't fire the Stop hook, and a killed session never fires SessionEnd, so a
+    // "working" session also has to still have a running process and not have been interrupted.
+    private var liveCache: [String: (at: Double, updated: Double, live: Bool)] = [:]
+    private func isLive(_ s: Session) -> Bool {
+        let now = CACurrentMediaTime()
+        if let c = liveCache[s.id], c.updated == s.updated, now - c.at < 1.5 { return c.live }
+        var live = true
+        let lines = meta(s.id)
+        if lines.count > 3, let pid = lines[3].split(separator: " ").first.flatMap({ pid_t($0) }),
+           kill(pid, 0) != 0, errno != EPERM { live = false }
+        if live, let t = lines.first, !t.isEmpty, let (interrupted, mtime) = Self.lastTurn(t),
+           interrupted, mtime >= s.updated - 1 { live = false }
+        liveCache[s.id] = (now, s.updated, live)
+        return live
+    }
+
+    /// Whether the transcript's last message is "[Request interrupted by user...]", and when it was last written.
+    private static func lastTurn(_ path: String) -> (Bool, Double)? {
+        guard let h = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? h.close() }
+        let mtime = ((try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (try? h.seekToEnd()) ?? 0
+        try? h.seek(toOffset: size > 65536 ? size - 65536 : 0)
+        guard let data = try? h.readToEnd(), let text = String(data: data, encoding: .utf8) else { return nil }
+        for line in text.split(separator: "\n").reversed() {
+            guard line.hasPrefix("{\"type\":\"user\"") || line.hasPrefix("{\"type\":\"assistant\"") else { continue }
+            return (line.contains("[Request interrupted by user"), mtime)
+        }
+        return nil
+    }
+    var waiting: [Session] { effectiveScope.filter { $0.state == "waiting" } }
     var done: [Session] {
         let now = Date().timeIntervalSince1970
-        return sessions.filter { $0.state == "done" && now - $0.since < Self.doneHold }
+        return effectiveScope.filter { $0.state == "done" && now - $0.since < Self.doneHold }
     }
 
     private func computeMood() -> Mood {
@@ -127,9 +229,33 @@ final class StatusModel {
         case .waiting: group = waiting
         case .working: group = working
         case .done: group = done
-        case .idle: group = sessions
+        case .idle: group = effectiveScope
         }
-        return (group.isEmpty ? sessions : group).max { $0.updated < $1.updated }
+        let pool = group.isEmpty ? effectiveScope : group
+        // The Claude desktop app comes first: a terminal session only wins when no desktop session is in the running.
+        let desktop = Settings.desktopFirst ? pool.filter { isDesktop($0.id) } : []
+        return (desktop.isEmpty ? pool : desktop).max { $0.updated < $1.updated }
+    }
+
+    /// Sessions doing something right now or open and ready: the Claude app's own list (cloud sessions included)
+    /// plus terminal sessions, which only the hooks know about.
+    func activeSessionCount() -> Int {
+        let now = Date().timeIntervalSince1970
+        var n = ClaudeAppUsage.shared.usage?.active
+            ?? sessions.filter { isDesktop($0.id) && ($0.state == "working" || $0.state == "waiting") && isLive($0) }.count
+        n += sessions.filter { !isDesktop($0.id) && isLive($0) && ($0.state == "working" || $0.state == "waiting" || now - $0.updated < 1800) }.count
+        return n
+    }
+
+    private var desktopCache: [String: Bool] = [:]
+    /// Is this session running in the Claude desktop app (as opposed to a terminal or an editor)?
+    func isDesktop(_ sid: String) -> Bool {
+        if let c = desktopCache[sid] { return c }
+        let l = meta(sid)
+        guard l.count > 2 else { return false }   // not known yet: don't remember
+        let d = l[2] == ClaudeApp.desktopBundleId
+        desktopCache[sid] = d
+        return d
     }
 
     func detailInfo() -> (SessionDetails?, Limits?) {
@@ -157,8 +283,16 @@ final class StatusModel {
 
     /// Brings the app running the focus session to the front (Terminal, iTerm, VS Code, Claude...).
     func activateFocusApp() {
+        // Claude desktop app: open the session itself (claude://code/continue?session=<id>), not just the app.
+        if let sid = focusSession?.id, meta(sid).count > 2, meta(sid)[2] == ClaudeApp.desktopBundleId,
+           let local = DesktopSessions.shared.localId(cli: sid),
+           let url = URL(string: "claude://code/continue?session=\(local)") {
+            NSWorkspace.shared.open(url)
+            return
+        }
         focusApp()?.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
     }
+
 
     /// The hook's notes on a session: transcript, cwd, app, ancestor pids, project, branch, project commands.
     func meta(_ sid: String) -> [String] {
@@ -179,19 +313,7 @@ final class StatusModel {
     func focusApp() -> NSRunningApplication? {
         if let sid = focusSession?.id, let app = Self.hostApp(meta(sid)) { return app }
         // No session info: fall back to the Claude desktop app if it's open.
-        return NSRunningApplication.runningApplications(withBundleIdentifier: CommandCatalog.desktopBundleId).first
-    }
-
-    /// Where a slash command should go: the app you're in, if it runs a Claude session (its most
-    /// recent one), else the app of the session the bar is about.
-    func commandTarget() -> (app: NSRunningApplication?, meta: [String]) {
-        if let front = NSWorkspace.shared.frontmostApplication {
-            for s in sessions.sorted(by: { $0.updated > $1.updated }) {
-                let lines = meta(s.id)
-                if Self.hostApp(lines)?.processIdentifier == front.processIdentifier { return (front, lines) }
-            }
-        }
-        return (focusApp(), focusSession.map { meta($0.id) } ?? [])
+        return NSRunningApplication.runningApplications(withBundleIdentifier: ClaudeApp.desktopBundleId).first
     }
 
     private var usageCache: (at: Double, usage: AccountUsage?)?
@@ -199,7 +321,16 @@ final class StatusModel {
     func accountUsage() -> AccountUsage? {
         let now = CACurrentMediaTime()
         if let c = usageCache, now - c.at < 2 { return c.usage }
-        let u = AccountUsage.latest()
+        let snap = AccountUsage.latest()
+        var app: AccountUsage?
+        if let a = ClaudeAppUsage.shared.usage {
+            let t = Date().timeIntervalSince1970
+            var u = AccountUsage(at: a.at)
+            if let f = a.fiveHour, let r = a.fiveReset, r > t { u.fiveHour = f; u.fiveReset = r }
+            if let w = a.week, let r = a.weekReset, r > t { u.week = w; u.weekReset = r }
+            if u.fiveHour != nil || u.week != nil { app = u }
+        }
+        let u = [snap, app].compactMap { $0 }.max { $0.at < $1.at }
         usageCache = (now, u)
         return u
     }
@@ -238,6 +369,21 @@ final class StatusModel {
             let dots = String(repeating: ".", count: Int(t * 2.5) % 4)
             let w = working.sorted { $0.updated > $1.updated }
             var sub: String
+            if let s = w.first, !isPreview, !s.desc.isEmpty {
+                let started = turnStart(s)
+                // For a Claude app session the words are the app's own row, never the hook's idea of what's happening
+                // (the app's row lags the hooks by a second or three, so mixing them shows the wrong step).
+                let row = ClaudeAppText.shared
+                let words: String
+                if isDesktop(s.id) && AXIsProcessTrusted() && DesktopSessions.shared.viewed == s.id {
+                    words = row.text ?? row.lastSeen(since: started - 1) ?? s.desc
+                } else {
+                    words = s.desc
+                }
+                var sc = Scene(mood: .working, t: t, title: words, subtitle: Self.duration(now - started), live: true)
+                if s.mount > 0 { sc.shimmerT = Shimmer.tau(now: now, peak: s.mount + Shimmer.peakDelay) }
+                return sc
+            }
             if let s = w.first, !isPreview {
                 sub = "\(Self.label(for: s.tool)) · \(Self.duration(now - s.workStart))"
                 if w.count > 1 { sub += " · \(w.count) sessions" }
@@ -255,6 +401,15 @@ final class StatusModel {
             }
             return Scene(mood: .done, t: t, title: "Done!", subtitle: sub)
         }
+    }
+
+    /// When the app's timer started: the moment you sent the prompt. The app records it in the session's own file
+    /// (the on-screen seconds matched `now - latestUserFrameAt` exactly); the hook's notes are the fallback for
+    /// sessions that aren't in the app, and until the app has written the new prompt's time.
+    func turnStart(_ s: Session) -> Double {
+        let hook = s.turn > 0 ? s.turn : s.descStart
+        if let u = DesktopSessions.shared.userFrame(cli: s.id), u <= hook + 0.5, hook - u < 10 { return u }
+        return s.turn > 0 ? s.turn - 0.08 : s.descStart
     }
 
     static func label(for tool: String) -> String {
@@ -295,21 +450,36 @@ enum SpinnerVerbs {
 // MARK: - Views
 
 final class MascotView: NSView {
+    /// `content`: the words or the details (a page). `stage`: the mascot alone, fixed at the left while pages slide.
+    /// `tray`: the mascot on the minimised button.
+    enum Mode { case content, stage, tray }
+    /// Width of the mascot block on the left of the bar; the pages start after it.
+    static let leftBlock: CGFloat = 69
+
     let model: StatusModel
-    let compact: Bool
+    let mode: Mode
     var onTap: (() -> Void)?
     var onLongPress: (() -> Void)?
     private var swallowTap = false
-    /// Full bar only: show model / context / usage instead of the status text.
+    /// Content only: show model / context / usage instead of the status text.
     var detailsUntil: Double = 0
-    var showingDetails: Bool { !compact && CACurrentMediaTime() < detailsUntil }
+    var showingDetails: Bool { mode == .content && CACurrentMediaTime() < detailsUntil }
     func toggleDetails() { detailsUntil = showingDetails ? 0 : CACurrentMediaTime() + 15 }
 
-    init(model: StatusModel, compact: Bool) {
+    private static func size(_ m: Mode) -> NSSize {
+        switch m {
+        case .tray: return NSSize(width: 46, height: 30)
+        case .stage: return NSSize(width: fullWidth, height: 30)
+        case .content: return NSSize(width: fullWidth - leftBlock, height: 30)
+        }
+    }
+
+    init(model: StatusModel, mode: Mode) {
         self.model = model
-        self.compact = compact
-        super.init(frame: NSRect(x: 0, y: 0, width: compact ? 46 : MascotView.fullWidth, height: 30))
+        self.mode = mode
+        super.init(frame: NSRect(origin: .zero, size: Self.size(mode)))
         wantsLayer = true
+        guard mode != .stage else { return }
         let tap = NSClickGestureRecognizer(target: self, action: #selector(tapped))
         tap.allowedTouchTypes = .direct
         addGestureRecognizer(tap)
@@ -320,12 +490,12 @@ final class MascotView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    /// Room for the page + the page switcher (112). The 15"/16" Touch Bar has 660 pt for apps; the 13" one
-    /// (2008 px, not 2170) about 81 pt less, and the switcher buttons would be dropped if the page didn't shrink.
-    /// Override with `defaults write com.touchbarclaude.app pageWidth -float <pt>`.
+    /// Room for the Claude section. The Control Strip starts about 698 pt in on the 13" Touch Bar, so this keeps
+    /// clear of it; the 15"/16" has a little less to spare. Override with
+    /// `defaults write com.touchbarclaude.app pageWidth -float <pt>`.
     static let fullWidth: CGFloat = {
         if let w = UserDefaults.standard.object(forKey: "pageWidth") as? Double, w >= 300 { return CGFloat(w) }
-        return smallTouchBar ? 455 : 540
+        return smallTouchBar ? 685 : 645
     }()
 
     /// 13-inch MacBook Pros with a Touch Bar (2016-2022).
@@ -339,7 +509,9 @@ final class MascotView: NSView {
                 "MacBookPro16,2", "MacBookPro16,3", "MacBookPro17,1", "Mac14,7"].contains(model)
     }
     override var isFlipped: Bool { true }
-    override var intrinsicContentSize: NSSize { NSSize(width: compact ? 46 : Self.fullWidth, height: 30) }
+    override var intrinsicContentSize: NSSize { Self.size(mode) }
+    /// The stage sits over the pages and lets every touch through to them.
+    override func hitTest(_ point: NSPoint) -> NSView? { mode == .stage ? nil : super.hitTest(point) }
 
     @objc private func tapped() {
         if swallowTap { swallowTap = false; return }   // the finger-up that ended a long press
@@ -355,43 +527,46 @@ final class MascotView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
-        if showingDetails {
-            Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46, height: bounds.height), scene: model.scene(), compact: true)
-            let (d, l) = model.detailInfo()
-            DetailsRenderer.draw(c, bounds: bounds, details: d, limits: l)
-        } else {
-            Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: compact)
+        switch mode {
+        case .tray:
+            Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: true, withText: false, centered: true)
+        case .stage:
+            Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: false, withText: false)
+        case .content:
+            if showingDetails {
+                let (d, l) = model.detailInfo()
+                DetailsRenderer.draw(c, bounds: bounds, details: d, limits: l, leading: 4)
+            } else {
+                Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: false, withMascot: false)
+            }
         }
     }
 }
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDelegate, NSGestureRecognizerDelegate {
     let model = StatusModel()
     let trayId = NSTouchBarItem.Identifier("com.touchbarclaude.tray")
     let mainId = NSTouchBarItem.Identifier("com.touchbarclaude.main")
-    let navId = NSTouchBarItem.Identifier("com.touchbarclaude.nav")
+    let escId = NSTouchBarItem.Identifier("com.touchbarclaude.esc")
     var bar: NSTouchBar!
     var trayView: MascotView!
     var fullView: MascotView!
+    var stageView: MascotView!
     var statusItem: NSStatusItem!
 
-    // Pages: the mascot (status), "/" (slash commands) and stats, switched from the right of the bar.
-    enum Page: Int { case status, commands, stats }
+    // Two pages, flipped by swiping: Claude (status) and usage.
+    enum Page: Int { case status, stats }
     private(set) var page: Page = .status
     let pageHost = NSView()
-    let commandsPage = CommandsPage(frame: .zero)
+    let contentHost = NSView()   // clips the pages as they slide
+    let fullHost = NSView(), statsHost = NSView()
+    private var transitionToken = 0
+    private var transitionUntil = 0.0
     let today = TodayStats()
     var statsView: StatsView!
-    var nav: NSSegmentedControl!
-    static let navWidth: CGFloat = 112
 
-    /// Press Return after typing a command (off: it's typed and you press Return yourself).
-    var runCommands: Bool {
-        get { UserDefaults.standard.object(forKey: "runCommands") as? Bool ?? false }
-        set { UserDefaults.standard.set(newValue, forKey: "runCommands") }
-    }
     var timer: Timer?
     let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
 
@@ -402,6 +577,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         set { UserDefaults.standard.set(newValue, forKey: "keepShowing") }
     }
     let keepItem = NSMenuItem(title: "Keep on Touch Bar", action: nil, keyEquivalent: "")
+    let autoItem = NSMenuItem(title: "Pop up when status changes", action: nil, keyEquivalent: "")
+    let onlyItem = NSMenuItem(title: "Only while Claude is running", action: nil, keyEquivalent: "")
+    let loginItem = NSMenuItem(title: "Start at login", action: nil, keyEquivalent: "")
+    let axItem = NSMenuItem(title: "Accessibility", action: nil, keyEquivalent: "")
     /// While any screenshot UI is on screen (⌘⇧3 thumbnail, ⌘⇧4 crosshair, ⌘⇧5 toolbar, ⌘⇧6),
     /// the bar steps aside so the Touch Bar shows the screenshot controls (Cancel, Options...).
     private var steppedAside = false
@@ -443,9 +622,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         Renderer.workingTitleWidth = SpinnerVerbs.all
             .map { NSAttributedString(string: $0 + "...", attributes: [.font: titleFont]).size().width }
             .max() ?? 82
-        fullView = MascotView(model: model, compact: false)
-        fullView.widthAnchor.constraint(equalToConstant: MascotView.fullWidth).isActive = true
-        trayView = MascotView(model: model, compact: true)
+        fullView = MascotView(model: model, mode: .content)
+        stageView = MascotView(model: model, mode: .stage)
+        trayView = MascotView(model: model, mode: .tray)
         trayView.widthAnchor.constraint(equalToConstant: 46).isActive = true
         // Tap: jump to the app running Claude. Long-press: model / context / usage details.
         trayView.onTap = { [weak self] in self?.showBar() }
@@ -454,13 +633,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             self?.setPage(.status)
             self?.fullView.detailsUntil = CACurrentMediaTime() + 15
         }
-        fullView.onTap = { [weak self] in self?.model.activateFocusApp() }
+        fullView.onTap = { [weak self] in
+            guard let self else { return }
+            // Taps 2 and 3 only count towards minimising.
+            if !self.registerTap(), Settings.tapOpens { self.model.activateFocusApp() }
+        }
         fullView.onLongPress = { [weak self] in self?.fullView.toggleDetails() }
         setupPages()
 
         bar = NSTouchBar()
         bar.delegate = self
-        bar.defaultItemIdentifiers = [mainId, navId]
+        bar.defaultItemIdentifiers = [mainId]
+        bar.escapeKeyReplacementItemIdentifier = escId   // takes the ✕'s place with nothing
 
         let tray = NSCustomTouchBarItem(identifier: trayId)
         tray.view = trayView
@@ -473,7 +657,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         model.onMoodChange = { [weak self] m in
             guard let self, !self.steppedAside else { return }
             if self.keepShowing || (self.autoShow && m != .idle) { self.showBar() }
-            if m == .waiting { self.setPage(.status) }   // Claude needs you: show that, whatever page is up
+            if m == .waiting { self.setPage(.status, animated: true) }   // Claude needs you: show that, whatever page is up
         }
         model.tick()
         if onlyWithClaude && !ClaudePresence.isRunning() {
@@ -482,6 +666,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             startAnimating()
             showBar()
         }
+        ClaudeAppEvents.shared.start()
         watchForClaude()
     }
 
@@ -503,7 +688,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
                 let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                if app?.bundleIdentifier == CommandCatalog.desktopBundleId { self?.checkForClaude() }
+                if app?.bundleIdentifier == ClaudeApp.desktopBundleId { self?.checkForClaude() }
             }
         }
         presenceTimer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.checkForClaude() }
@@ -529,11 +714,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         statusItem.isVisible = false
         timer?.invalidate()
         timer = nil
-        setPage(.status)
     }
 
     private func wake() {
         asleep = false
+        setPage(startPage())
         PrivateTouchBar.setControlStripPresence(trayId, true)
         statusItem.isVisible = true
         model.tick()
@@ -543,7 +728,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
     private func startAnimating() {
         guard timer == nil else { return }
-        timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.frame() }
+        timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.frame() }
         RunLoop.main.add(timer!, forMode: .common)
     }
 
@@ -553,16 +738,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         checkForClaude()
     }
 
+    private var frameCount = 0
     private func frame() {
+        // 60 frames a second while words or pages are moving (the Touch Bar's own rate), 30 the rest of the time.
+        frameCount += 1
+        let moving = TextMorph.isMoving || CACurrentMediaTime() < transitionUntil
+        if !moving && frameCount % 2 == 1 { return }
         model.tick()
         checkScreenshot()
-        switch page {
-        case .status: fullView.needsDisplay = true
-        case .stats:
+        if page == .stats || CACurrentMediaTime() < transitionUntil {
+            ClaudeAppUsage.shared.poll()
             today.refresh(ifOlderThan: 15)
-            statsView.needsDisplay = true
-        case .commands: break
         }
+        // Both pages redraw while one is sliding over the other.
+        if page == .status || CACurrentMediaTime() < transitionUntil { fullView.needsDisplay = true }
+        if page == .stats || CACurrentMediaTime() < transitionUntil { statsView.needsDisplay = true }
+        stageView.needsDisplay = true
         trayView.needsDisplay = true
     }
 
@@ -570,99 +761,137 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
     private func setupPages() {
         statsView = StatsView(model: model, today: today)
-        commandsPage.onPick = { [weak self] cmd in self?.send(cmd) }
         pageHost.translatesAutoresizingMaskIntoConstraints = false
         pageHost.widthAnchor.constraint(equalToConstant: MascotView.fullWidth).isActive = true
         pageHost.heightAnchor.constraint(equalToConstant: 30).isActive = true
-        for v in [fullView!, commandsPage, statsView!] as [NSView] {
+
+        func fill(_ v: NSView, _ parent: NSView, leading: CGFloat = 0) {
             v.translatesAutoresizingMaskIntoConstraints = false
-            pageHost.addSubview(v)
+            parent.addSubview(v)
             NSLayoutConstraint.activate([
-                v.leadingAnchor.constraint(equalTo: pageHost.leadingAnchor),
-                v.trailingAnchor.constraint(equalTo: pageHost.trailingAnchor),
-                v.topAnchor.constraint(equalTo: pageHost.topAnchor),
-                v.bottomAnchor.constraint(equalTo: pageHost.bottomAnchor),
+                v.leadingAnchor.constraint(equalTo: parent.leadingAnchor, constant: leading),
+                v.trailingAnchor.constraint(equalTo: parent.trailingAnchor),
+                v.topAnchor.constraint(equalTo: parent.topAnchor),
+                v.bottomAnchor.constraint(equalTo: parent.bottomAnchor),
             ])
         }
-
-        nav = NSSegmentedControl(labels: ["", "/", ""], trackingMode: .selectOne, target: self, action: #selector(navChanged(_:)))
-        nav.setImage(Self.menuIcon(), forSegment: 0)
-        if let chart = NSImage(systemSymbolName: "chart.bar.fill", accessibilityDescription: "Stats") {
-            nav.setImage(chart, forSegment: 2)
-        } else {
-            nav.setLabel("Stats", forSegment: 2)
+        // The pages live right of the mascot block, clipped so they slide under its edge; the mascot stays put.
+        contentHost.wantsLayer = true
+        contentHost.layer?.masksToBounds = true
+        fill(contentHost, pageHost, leading: MascotView.leftBlock)
+        for (host, view) in [(fullHost, fullView!), (statsHost, statsView!)] as [(NSView, NSView)] {
+            host.wantsLayer = true
+            fill(host, contentHost)
+            fill(view, host)
         }
-        nav.setLabel("/", forSegment: 1)
-        nav.font = .systemFont(ofSize: 17, weight: .semibold)
-        for i in 0..<3 { nav.setWidth((Self.navWidth - 8) / 3, forSegment: i) }
-        nav.widthAnchor.constraint(equalToConstant: Self.navWidth).isActive = true
-        setPage(.status)
+        fill(stageView, pageHost)   // on top, touch-transparent
+
+        // Swipe either way to flip between Claude and usage. Triple tap hides the bar.
+        let swipe = NSPanGestureRecognizer(target: self, action: #selector(swiped(_:)))
+        swipe.allowedTouchTypes = .direct
+        swipe.delegate = self
+        pageHost.addGestureRecognizer(swipe)
+        let statsTap = NSClickGestureRecognizer(target: self, action: #selector(statsTapped))
+        statsTap.allowedTouchTypes = .direct
+        statsView.addGestureRecognizer(statsTap)
+        setPage(startPage())
     }
 
-    func setPage(_ p: Page) {
+    private func startPage() -> Page {
+        switch Settings.startPage {
+        case 1: return .stats
+        case 2: return Page(rawValue: Settings.lastPage) ?? .status
+        default: return .status
+        }
+    }
+
+    /// `direction`: 1 when the content moves left (the new page arrives from the right), -1 the other way.
+    func setPage(_ p: Page, animated: Bool = false, direction: CGFloat = 1) {
+        let old = page
         page = p
-        fullView.isHidden = p != .status
-        commandsPage.isHidden = p != .commands
-        statsView.isHidden = p != .stats
-        nav.selectedSegment = p.rawValue
-        switch p {
-        case .commands: loadCommands()
-        case .stats: today.refresh(ifOlderThan: 5)
-        case .status: break
-        }
-    }
-
-    @objc private func navChanged(_ sender: NSSegmentedControl) {
-        setPage(Page(rawValue: sender.selectedSegment) ?? .status)
-    }
-
-    /// The commands for the session you'd be typing into (its app decides which built-ins apply).
-    private func loadCommands() {
-        let target = model.commandTarget()
-        let desktop = target.app?.bundleIdentifier == CommandCatalog.desktopBundleId
-            || (target.meta.count > 2 && target.meta[2] == CommandCatalog.desktopBundleId)
-            // No terminal in the VS Code / Cursor extension panel or the Claude app: leave out terminal-only commands.
-            || (target.meta.count > 7 && ["claude-vscode", "claude-desktop"].contains(target.meta[7]))
-        let project = target.meta.count > 6 ? target.meta[6].split(separator: " ").map(String.init) : []
-        commandsPage.setCommands(CommandCatalog.load(desktop: desktop, projectCommands: project))
-    }
-
-    /// Types "/name" into the app running Claude (bringing it forward first), and Return if that's on.
-    private func send(_ cmd: SlashCommand) {
-        guard KeyTyper.allowed else {
-            KeyTyper.requestAccess()
-            commandsPage.toast("Allow Touchbar Claude in Settings → Privacy & Security → Accessibility, then tap again", seconds: 5)
-            return
-        }
-        guard let app = model.commandTarget().app else {
-            commandsPage.toast("No Claude session found. Start Claude first")
-            return
-        }
-        let text = "/" + cmd.name, run = runCommands
-        let name = app.localizedName ?? "Claude"
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
-            app.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
-        }
-        // Only type once that app is really in front, so keystrokes never land somewhere else.
-        func attempt(_ n: Int) {
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier {
-                DispatchQueue.main.asyncAfter(deadline: .now() + (n == 0 ? 0 : 0.15)) { [weak self] in
-                    KeyTyper.type(text, pressReturn: run) {
-                        self?.commandsPage.toast(run ? "Ran \(text) in \(name)" : "Typed \(text) in \(name). Press Return to run it")
-                    }
-                }
-            } else if n < 20 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { attempt(n + 1) }
-            } else {
-                commandsPage.toast("Couldn't bring \(name) to the front. Click it, then tap again")
+        Settings.lastPage = p.rawValue
+        let incoming = p == .status ? fullHost : statsHost
+        let outgoing = p == .status ? statsHost : fullHost
+        transitionToken += 1
+        let token = transitionToken
+        if animated && old != p {
+            incoming.isHidden = false
+            outgoing.isHidden = false
+            slide(incoming, from: direction * 52, to: 0, fromAlpha: 0, toAlpha: 1)
+            slide(outgoing, from: 0, to: -direction * 52, fromAlpha: 1, toAlpha: 0)
+            transitionUntil = CACurrentMediaTime() + 0.4
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) { [weak self] in
+                guard let self, token == self.transitionToken else { return }
+                outgoing.isHidden = true
+                self.resetLayer(outgoing)
             }
+        } else {
+            incoming.isHidden = false
+            outgoing.isHidden = true
+            resetLayer(incoming)
+            resetLayer(outgoing)
         }
-        attempt(0)
+        if p == .stats { today.refresh(ifOlderThan: 5) }
+    }
+
+    private func resetLayer(_ v: NSView) {
+        guard let l = v.layer else { return }
+        l.removeAllAnimations()
+        l.transform = CATransform3DIdentity
+        l.opacity = 1
+    }
+
+    /// A page gliding sideways while it fades, like the Claude app's own transitions.
+    private func slide(_ v: NSView, from: CGFloat, to: CGFloat, fromAlpha: Float, toAlpha: Float) {
+        guard let l = v.layer else { return }
+        l.removeAllAnimations()
+        l.transform = CATransform3DMakeTranslation(to, 0, 0)
+        l.opacity = toAlpha
+        let move = CABasicAnimation(keyPath: "transform.translation.x")
+        move.fromValue = from
+        move.toValue = to
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = fromAlpha
+        fade.toValue = toAlpha
+        for a in [move, fade] {
+            a.duration = 0.3
+            a.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.8, 0.3, 1)
+            l.add(a, forKey: a.keyPath)
+        }
+    }
+
+    @objc private func swiped(_ g: NSPanGestureRecognizer) {
+        guard g.state == .ended else { return }
+        let dx = g.translation(in: pageHost).x
+        if abs(dx) > 30 { setPage(page == .status ? .stats : .status, animated: true, direction: dx < 0 ? 1 : -1) }
+    }
+
+    // Three quick taps minimise the bar. Counted by hand so a single tap never has to wait to see if more follow.
+    private var tapTimes: [Double] = []
+    /// Returns true if this tap is the 2nd or 3rd of a quick run.
+    @discardableResult
+    func registerTap() -> Bool {
+        let now = CACurrentMediaTime()
+        tapTimes = tapTimes.filter { now - $0 < 0.9 } + [now]
+        if tapTimes.count >= 3 {
+            tapTimes = []
+            if Settings.tripleTapHides { hideBar() }
+            return Settings.tripleTapHides
+        }
+        return tapTimes.count >= 2
+    }
+    @objc private func statsTapped() { registerTap() }
+
+    // A swipe must not also count as a tap on the mascot.
+    func gestureRecognizer(_ g: NSGestureRecognizer, shouldBeRequiredToFailBy other: NSGestureRecognizer) -> Bool {
+        other is NSClickGestureRecognizer
     }
 
     @objc func showBar() {
         guard !asleep else { return }
+        PrivateTouchBar.showCloseBox(false)
         PrivateTouchBar.present(bar, trayId: trayId)
+        PrivateTouchBar.showCloseBox(false)
     }
     @objc func hideBar() { PrivateTouchBar.minimize(bar) }
 
@@ -676,7 +905,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         let item = NSCustomTouchBarItem(identifier: id)
         switch id {
         case mainId: item.view = pageHost
-        case navId: item.view = nav
+        case escId:
+            let v = NSView(frame: .zero)
+            v.translatesAutoresizingMaskIntoConstraints = false
+            v.widthAnchor.constraint(equalToConstant: 1).isActive = true
+            item.view = v
         default: return nil
         }
         return item
@@ -684,30 +917,107 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
     // MARK: Menu bar
 
+    // MARK: Settings menu
+
+    private var menuRefreshers: [() -> Void] = []
+
+    private func header(_ title: String) -> NSMenuItem {
+        if #available(macOS 14.0, *) { return NSMenuItem.sectionHeader(title: title) }
+        let it = NSMenuItem(title: title.uppercased(), action: nil, keyEquivalent: "")
+        it.isEnabled = false
+        return it
+    }
+
+    /// A tick-box item for a setting kept in UserDefaults.
+    private func toggle(_ title: String, key: String, default fallback: Bool, tip: String) -> NSMenuItem {
+        let it = NSMenuItem(title: title, action: #selector(toggleSetting(_:)), keyEquivalent: "")
+        it.target = self
+        it.toolTip = tip
+        it.representedObject = ["key": key, "default": fallback] as NSDictionary
+        menuRefreshers.append { it.state = (UserDefaults.standard.object(forKey: key) as? Bool ?? fallback) ? .on : .off }
+        return it
+    }
+
+    /// A submenu of exclusive choices for a number kept in UserDefaults.
+    private func choices(_ title: String, key: String, options: [(String, Int)], tip: String) -> NSMenuItem {
+        let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        parent.toolTip = tip
+        let sub = NSMenu()
+        var items: [(NSMenuItem, Int)] = []
+        for (name, value) in options {
+            let it = sub.addItem(withTitle: name, action: #selector(chooseSetting(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = ["key": key, "value": value] as NSDictionary
+            items.append((it, value))
+        }
+        parent.submenu = sub
+        menuRefreshers.append { for (it, v) in items { it.state = UserDefaults.standard.integer(forKey: key) == v ? .on : .off } }
+        return parent
+    }
+
+    private func action(_ title: String, _ sel: Selector) -> NSMenuItem {
+        let it = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+        it.target = self
+        return it
+    }
+
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.isVisible = true   // macOS remembers it hidden from the last time Claude wasn't running
         statusItem.button?.image = Self.menuIcon()
         let menu = NSMenu()
         menu.delegate = self
+        menuRefreshers = []
+
         statusLine.isEnabled = false
         menu.addItem(statusLine)
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Show on Touch Bar", action: #selector(showBar), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Hide from Touch Bar", action: #selector(hideBar), keyEquivalent: "").target = self
+        menu.addItem(action("Show on Touch Bar", #selector(showBar)))
+        menu.addItem(action("Hide from Touch Bar", #selector(hideBar)))
+
+        menu.addItem(.separator())
+        menu.addItem(header("Touch Bar"))
         keepItem.action = #selector(toggleKeep(_:))
         keepItem.target = self
-        keepItem.state = keepShowing ? .on : .off
+        keepItem.toolTip = "Bring the bar back on every status change, Ready included"
         menu.addItem(keepItem)
-        let auto = menu.addItem(withTitle: "Pop up when status changes", action: #selector(toggleAuto(_:)), keyEquivalent: "")
-        auto.target = self
-        auto.state = autoShow ? .on : .off
-        let run = menu.addItem(withTitle: "Run slash commands right away", action: #selector(toggleRun(_:)), keyEquivalent: "")
-        run.target = self
-        run.state = runCommands ? .on : .off
-        let only = menu.addItem(withTitle: "Only while Claude is running", action: #selector(toggleOnlyWithClaude(_:)), keyEquivalent: "")
-        only.target = self
-        only.state = onlyWithClaude ? .on : .off
+        autoItem.action = #selector(toggleAuto(_:))
+        autoItem.target = self
+        autoItem.toolTip = "Slide the bar up when Claude starts working, needs you, or finishes"
+        menu.addItem(autoItem)
+        onlyItem.action = #selector(toggleOnlyWithClaude(_:))
+        onlyItem.target = self
+        onlyItem.toolTip = "Leave the Touch Bar alone while Claude isn't running"
+        menu.addItem(onlyItem)
+        loginItem.action = #selector(toggleLogin(_:))
+        loginItem.target = self
+        loginItem.toolTip = "Start Touchbar Claude when you log in"
+        menu.addItem(loginItem)
+
+        menu.addItem(.separator())
+        menu.addItem(header("Claude page"))
+        menu.addItem(toggle("Shine on the status words", key: "shine", default: true, tip: "The highlight sweeping over what Claude is doing, as in the Claude app"))
+        menu.addItem(toggle("Loading animation", key: "spinner", default: true, tip: "The Claude app's four-dot animation beside the words"))
+        menu.addItem(toggle("Tap opens the session", key: "tapOpens", default: true, tip: "Tapping the Claude section jumps to the session in the Claude app"))
+        menu.addItem(toggle("Triple-tap hides the bar", key: "tripleTapHides", default: true, tip: "Three quick taps minimise it"))
+
+        menu.addItem(.separator())
+        menu.addItem(header("Usage page"))
+        menu.addItem(toggle("Show tokens today", key: "showTokens", default: true, tip: "Tokens used across every session since midnight"))
+        menu.addItem(toggle("Show active sessions", key: "showSessions", default: true, tip: "Sessions running or waiting for you: the Claude app's (cloud ones too) and Terminal's"))
+        menu.addItem(choices("Context window", key: "contextWindow", options: [("Work it out from the model", 0), ("200K", 200_000), ("1M", 1_000_000)],
+                             tip: "What the context figure is measured against (459k/1M)"))
+        menu.addItem(choices("Open on", key: "startPage", options: [("Claude", 0), ("Usage", 1), ("Wherever I left it", 2)],
+                             tip: "Which page the bar starts on"))
+        menu.addItem(action("Refresh usage now", #selector(refreshUsage)))
+
+        menu.addItem(.separator())
+        menu.addItem(header("Sources"))
+        menu.addItem(toggle("Follow the session I'm viewing", key: "followViewed", default: true, tip: "The Claude page shows the session you last opened in the Claude app, and changes as you switch"))
+        menu.addItem(toggle("Claude desktop app first", key: "desktopFirst", default: true, tip: "When the app and a Terminal session are both busy, follow the app"))
+        axItem.target = self
+        menu.addItem(axItem)
+
         menu.addItem(.separator())
         let previewMenu = NSMenu()
         for (title, m) in [("Idle", Mood.idle), ("Building", .working), ("Needs you", .waiting), ("Done + flag", .done)] {
@@ -725,16 +1035,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     func menuWillOpen(_ menu: NSMenu) {
         let s = model.scene()
         statusLine.title = "\(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))) — \(s.subtitle)"
+        keepItem.state = keepShowing ? .on : .off
+        autoItem.state = autoShow ? .on : .off
+        onlyItem.state = onlyWithClaude ? .on : .off
+        loginItem.state = startsAtLogin ? .on : .off
+        for r in menuRefreshers { r() }
+        if AXIsProcessTrusted() {
+            axItem.title = "Accessibility: allowed ✓"
+            axItem.action = nil
+            axItem.isEnabled = false
+        } else {
+            axItem.title = "Allow Accessibility to read the Claude app…"
+            axItem.action = #selector(openAccessibilitySettings)
+            axItem.isEnabled = true
+        }
+    }
+
+    @objc private func toggleSetting(_ sender: NSMenuItem) {
+        guard let spec = sender.representedObject as? NSDictionary, let key = spec["key"] as? String,
+              let fallback = spec["default"] as? Bool else { return }
+        sender.state = Settings.flip(key, default: fallback) ? .on : .off
+    }
+
+    @objc private func chooseSetting(_ sender: NSMenuItem) {
+        guard let spec = sender.representedObject as? NSDictionary, let key = spec["key"] as? String,
+              let value = spec["value"] as? Int else { return }
+        Settings.set(value, for: key)
+        if key == "startPage" || key == "contextWindow" { statsView.needsDisplay = true }
+    }
+
+    @objc private func refreshUsage() {
+        ClaudeAppUsage.shared.refreshNow()
+        setPage(.stats, animated: true)
+    }
+
+    @objc private func openAccessibilitySettings() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    }
+
+    // Start at login: the same LaunchAgent install.sh --login sets up. Turning it on or off takes effect at the
+    // next login; the app that's running now isn't touched.
+    private var agentURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/com.touchbarclaude.app.plist")
+    }
+    var startsAtLogin: Bool { FileManager.default.fileExists(atPath: agentURL.path) }
+
+    @objc private func toggleLogin(_ sender: NSMenuItem) {
+        if startsAtLogin {
+            try? FileManager.default.removeItem(at: agentURL)
+        } else if let exe = Bundle.main.executablePath {
+            let plist: [String: Any] = ["Label": "com.touchbarclaude.app", "ProgramArguments": [exe], "RunAtLoad": true]
+            try? FileManager.default.createDirectory(at: agentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            (plist as NSDictionary).write(to: agentURL, atomically: true)
+        }
+        sender.state = startsAtLogin ? .on : .off
     }
 
     @objc private func toggleAuto(_ sender: NSMenuItem) {
         autoShow.toggle()
         sender.state = autoShow ? .on : .off
-    }
-
-    @objc private func toggleRun(_ sender: NSMenuItem) {
-        runCommands.toggle()
-        sender.state = runCommands ? .on : .off
     }
 
     @objc private func preview(_ sender: NSMenuItem) {

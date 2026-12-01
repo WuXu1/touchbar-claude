@@ -231,10 +231,9 @@ final class StatsView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
-        Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46, height: bounds.height), scene: model.scene(), compact: true)
         let (d, l) = model.detailInfo()
-        StatsRenderer.draw(c, bounds: bounds, account: ClaudeAccount.current(), usage: model.accountUsage(),
-                           details: d, limits: l, today: today.totals)
+        StatsRenderer.draw(c, bounds: bounds, usage: model.accountUsage(), details: d, limits: l,
+                           today: today.totals, active: model.activeSessionCount())
     }
 }
 
@@ -249,13 +248,19 @@ struct ChipRow {
 
     init(_ c: CGContext, bounds: CGRect, x: CGFloat) { self.c = c; self.bounds = bounds; self.x = x }
 
+    /// `trailing` sits at the top right of the chip (the reset time over a usage bar); `ring` adds the Claude
+    /// app's little progress ring after the value.
     mutating func chip(_ label: String, _ value: String, gauge pct: Double? = nil, gaugeWidth: CGFloat = 32,
-                       joined: Bool = false, dim: Bool = false) {
+                       trailing: String? = nil, ring: Double? = nil, joined: Bool = false, dim: Bool = false) {
         let w = DetailsRenderer.width
+        let valueW = w(value, Self.valueFont)
+        let valueX: CGFloat = pct == nil ? 0 : gaugeWidth + 6
+        let sectionW = valueX + valueW + (ring == nil ? 0 : 20)
+        let topW = w(label, Self.labelFont) + (trailing.map { w($0, Self.labelFont) + 14 } ?? 0)
+        let need = max(sectionW, topW)
         let room = bounds.maxX - 4 - x - (first ? 0 : joined ? 14 : 17)
-        // Leave a chip out rather than cut its label off (long values may still truncate).
-        guard room > (pct == nil ? max(24, min(w(value, Self.valueFont), 60)) : gaugeWidth + 6 + w(value, Self.valueFont)),
-              room >= w(label, Self.labelFont) else { return }
+        // Leave a chip out rather than cut it off.
+        guard room >= need else { return }
         if joined && !first {
             x += 14
         } else if !first {
@@ -264,57 +269,60 @@ struct ChipRow {
             x += 17
         }
         first = false
-        let vx = x + (pct == nil ? 0 : gaugeWidth + 6)
-        DetailsRenderer.text(label, Self.labelFont, NSColor(white: 1, alpha: 0.45), at: NSPoint(x: x, y: bounds.minY + 1), maxWidth: room)
+        DetailsRenderer.text(label, Self.labelFont, NSColor(white: 1, alpha: 0.45), at: NSPoint(x: x, y: bounds.minY + 1))
+        if let trailing {
+            DetailsRenderer.text(trailing, Self.labelFont, NSColor(white: 1, alpha: 0.45),
+                                 at: NSPoint(x: x + need - w(trailing, Self.labelFont), y: bounds.minY + 1))
+        }
         if let pct { DetailsRenderer.gauge(c, x: x, y: bounds.minY + 18, pct: pct, width: gaugeWidth) }
-        DetailsRenderer.text(value, Self.valueFont, NSColor(white: 1, alpha: dim ? 0.55 : 1),
-                             at: NSPoint(x: vx, y: bounds.minY + 13), maxWidth: room - (vx - x))
-        x += min(room, ceil(max(w(label, Self.labelFont), vx - x + w(value, Self.valueFont))))
+        DetailsRenderer.text(value, Self.valueFont, NSColor(white: 1, alpha: dim ? 0.55 : 1), at: NSPoint(x: x + valueX, y: bounds.minY + 13))
+        if let ring { DetailsRenderer.ring(c, center: CGPoint(x: x + valueX + valueW + 14, y: bounds.minY + 20.5), fraction: ring) }
+        x += need
     }
 }
 
 enum StatsRenderer {
-    static func draw(_ c: CGContext, bounds: CGRect, account a: ClaudeAccount?, usage u: AccountUsage?,
-                     details d: SessionDetails?, limits l: Limits?, today t: TodayStats.Totals) {
-        var row = ChipRow(c, bounds: bounds, x: bounds.minX + 54)
+    static func draw(_ c: CGContext, bounds: CGRect, usage u: AccountUsage?, details d: SessionDetails?,
+                     limits l: Limits?, today t: TodayStats.Totals, active: Int) {
+        var row = ChipRow(c, bounds: bounds, x: bounds.minX + 1)
         let w = DetailsRenderer.width
 
-        // Who is logged in: follows you when you log out and in with another account.
-        if let a {
-            row.chip(a.plan.isEmpty ? "ACCOUNT" : "ACCOUNT · \(a.plan.uppercased())", a.name)
-        } else {
-            row.chip("ACCOUNT", "logged out", dim: true)
-        }
-
-        // Plan usage: account-wide, so shown even for Claude app sessions.
-        if let u {
-            func limit(_ name: String, _ used: Double, _ reset: Double, joined: Bool) {
-                let label = "\(name) ↻\(DetailsRenderer.resetIn(reset))", value = "\(Int(used.rounded()))%"
-                let bar = max(40, ceil(w(label, ChipRow.labelFont) - w(value, ChipRow.valueFont)) - 6)
-                row.chip(label, value, gauge: used / 100, gaugeWidth: bar, joined: joined)
-            }
-            if let used = u.fiveHour, let reset = u.fiveReset { limit("5 HOURS", used, reset, joined: false) }
-            if let used = u.week, let reset = u.weekReset { limit("WEEK", used, reset, joined: u.fiveHour != nil) }
-            let age = Date().timeIntervalSince(u.at)
-            if age > Limits.freshFor { row.chip("AS OF", ago(age), joined: true, dim: true) }
-        } else {
-            row.chip("PLAN USAGE", "send a prompt in Terminal", dim: true)
-        }
-
-        // The session the bar is about: how full its context is.
+        // Plan usage: account-wide, so shown even for Claude app sessions. The bars share out whatever room
+        // the other chips leave.
+        let limits: [(String, Double, Double)] = [
+            u?.fiveHour.flatMap { f in u?.fiveReset.map { ("5 HOURS", f, $0) } },
+            u?.week.flatMap { f in u?.weekReset.map { ("WEEK", f, $0) } },
+        ].compactMap { $0 }
+        var context: (String, Double)?
         if let d, d.contextTokens > 0 {
-            if let limit = l?.contextLimit {
-                row.chip("CONTEXT", "\(compactTokens(d.contextTokens))/\(compactTokens(limit))",
-                         gauge: Double(d.contextTokens) / Double(limit))
-            } else {
-                row.chip("CONTEXT", compactTokens(d.contextTokens))
+            let limit = l?.contextLimit ?? Settings.contextWindow(model: d.model, tokens: d.contextTokens)
+            context = ("\(compactTokens(d.contextTokens)) / \(compactTokens(limit))", Double(d.contextTokens) / Double(limit))
+        }
+        var others: CGFloat = 0, chips = limits.count
+        for (_, _, _) in limits { others += 6 + w("100%", ChipRow.valueFont) }
+        if let context { others += max(w("CONTEXT", ChipRow.labelFont), w(context.0, ChipRow.valueFont) + 20); chips += 1 }
+        if Settings.showTokens { others += max(w("TOKENS TODAY", ChipRow.labelFont), w(compactTokens(t.tokens), ChipRow.valueFont)); chips += 1 }
+        if Settings.showSessions { others += max(w("ACTIVE SESSIONS", ChipRow.labelFont), w("\(active)", ChipRow.valueFont)); chips += 1 }
+        let age = u.map { Date().timeIntervalSince($0.at) } ?? 0
+        if u != nil, age > Limits.freshFor { others += max(w("AS OF", ChipRow.labelFont), w(ago(age), ChipRow.valueFont)); chips += 1 }
+        let room = bounds.width - 6 - others - CGFloat(max(0, chips - 1)) * 17
+        let bar = limits.isEmpty ? 0 : min(190, max(90, room / CGFloat(limits.count)))
+
+        if !limits.isEmpty {
+            for (i, (name, used, reset)) in limits.enumerated() {
+                row.chip(name, "\(Int(used.rounded()))%", gauge: used / 100, gaugeWidth: bar,
+                         trailing: "↻\(DetailsRenderer.resetIn(reset))", joined: false && i > 0)
             }
+            if age > Limits.freshFor { row.chip("AS OF", ago(age), dim: true) }
+        } else {
+            row.chip("PLAN USAGE", AXIsProcessTrusted() ? "open the Claude app" : "allow Accessibility", dim: true)
         }
 
-        // Today, every session.
-        row.chip("TOKENS TODAY", compactTokens(t.tokens))
-        row.chip("PROMPTS", "\(t.prompts)", joined: true)
-        row.chip("SESSIONS", "\(t.sessions)", joined: true)
+        // The session the bar is about: how much of its context window is used.
+        if let context { row.chip("CONTEXT", context.0, ring: context.1) }
+
+        if Settings.showTokens { row.chip("TOKENS TODAY", compactTokens(t.tokens)) }
+        if Settings.showSessions { row.chip("ACTIVE SESSIONS", "\(active)") }
     }
 
     private static func ago(_ s: Double) -> String {
