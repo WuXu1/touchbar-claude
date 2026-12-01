@@ -786,9 +786,9 @@ enum Renderer {
             if Settings.spinner {
                 // The Claude app's own loading animation (recorded from it, see SpinnerSheet), left of the text.
                 SpinnerFrames.draw(at: sc.t, in: NSRect(x: x, y: bounds.midY - 10, width: 20, height: 20))
-                x += 32   // the app leaves ~15.5 pt of ink between the dots and the words
+                x += 32.5   // the app leaves ~15.5-16 pt of ink between the dots and the words
             }
-            let room = max(0, maxX - x - time.w - 16 - 14)   // the app's gaps: 18.5 pt of ink between words and time, 9 to the arrow
+            let room = max(0, maxX - x - time.w - 8 - 14)   // the app's gaps (settled rows): ~10 pt of ink between words and time, 8.5 to the arrow
             guard let words = TextImage.make(TextImage.fit(sc.title, font: liveFont, width: room), font: liveFont) else { return }
             let textW = words.w
             let tau = sc.shimmerT ?? Shimmer.tau(now: sc.t, peak: Shimmer.peakDelay)
@@ -805,8 +805,8 @@ enum Renderer {
                 func smooth(_ v: Double) -> Double { let t = min(1, max(0, v)); return t * t * (3 - 2 * t) }
                 TextImage.draw(old, in: c, at: CGPoint(x: x, y: top - 5 * CGFloat(m.e)), alpha: 0.68 * (1 - smooth(m.p / 0.45)), clip: clip)
                 TextImage.draw(words, in: c, at: CGPoint(x: x, y: top + 7 * CGFloat(1 - m.e)), alpha: 0.68 * smooth(m.p / 0.4), clip: clip)
-                TextImage.draw(time, in: c, at: CGPoint(x: x + ew + 16, y: bounds.midY - time.h / 2), alpha: 0.55)
-                drawArrow(c, x: x + ew + 16 + time.w + 5, midY: bounds.midY)
+                TextImage.draw(time, in: c, at: CGPoint(x: x + ew + 7, y: bounds.midY - time.h / 2), alpha: 0.55)
+                drawArrow(c, x: x + ew + 7 + time.w + 4.5, midY: bounds.midY)
             } else {
                 if shine {
                     TextImage.draw(words, in: c, at: CGPoint(x: x, y: top), alpha: 0.68)
@@ -824,8 +824,8 @@ enum Renderer {
                 } else {
                     TextImage.draw(words, in: c, at: CGPoint(x: x, y: top), alpha: 0.78)
                 }
-                TextImage.draw(time, in: c, at: CGPoint(x: x + textW + 16, y: bounds.midY - time.h / 2), alpha: 0.55)
-                drawArrow(c, x: x + textW + 16 + time.w + 5, midY: bounds.midY)
+                TextImage.draw(time, in: c, at: CGPoint(x: x + textW + 7, y: bounds.midY - time.h / 2), alpha: 0.55)
+                drawArrow(c, x: x + textW + 7 + time.w + 4.5, midY: bounds.midY)
             }
             return
         }
