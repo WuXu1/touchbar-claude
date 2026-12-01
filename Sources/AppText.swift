@@ -56,7 +56,7 @@ final class ClaudeAppText {
         wantUntil = CACurrentMediaTime() + 1.5
         if timer == nil {
             let t = DispatchSource.makeTimerSource(queue: queue)
-            t.schedule(deadline: .now(), repeating: 0.05, leeway: .milliseconds(5))
+            t.schedule(deadline: .now(), repeating: 0.4, leeway: .milliseconds(50))   // a safety net: the app announces changes itself
             t.setEventHandler { [weak self] in self?.tick() }
             timer = t
             t.resume()
